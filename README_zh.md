@@ -72,6 +72,7 @@ npx playwright install chromium
       "env": {
         "BROWSER_POOL_BASE_PORT": "9000",
         "BROWSER_POOL_MAX_INSTANCES": "10",
+        "BROWSER_POOL_GLOBAL_MAX": "12",
         "BROWSER_POOL_INSTANCE_TIMEOUT_MS": "1800000",
         "BROWSER_POOL_DEBUG": "0"
       }
@@ -163,20 +164,28 @@ tools: mcp__playwright-pool__*, Read, Bash
 | 环境变量 | 默认值 | 说明 |
 |---------|--------|------|
 | `BROWSER_POOL_BASE_PORT` | `9000` | 浏览器实例起始端口 |
-| `BROWSER_POOL_MAX_INSTANCES` | `10` | 最大并发浏览器实例数（每个约占用 300MB 内存） |
+| `BROWSER_POOL_MAX_INSTANCES` | `10` | **每个 wrapper** 的最大并发浏览器实例数（每个约占用 300MB 内存） |
+| `BROWSER_POOL_GLOBAL_MAX` | `0`（不启用） | **跨所有会话**的全局浏览器实例上限（多个 Claude Code 窗口共享）。基于文件锁计数器（`~/.browser-pool/`）。例如设为 `12` 可限制所有会话合计最多 12 个实例。 |
 | `BROWSER_POOL_INSTANCE_TIMEOUT_MS` | `1800000` | 空闲回收时间（毫秒），默认 30 分钟 |
 | `BROWSER_POOL_DEBUG` | `0` | 设为 `1` 开启调试日志（写入 `debug.log`） |
 
 修改后重启 Claude Code 生效。
 
+> 💡 **全局上限**（`BROWSER_POOL_GLOBAL_MAX`）：每个 Claude Code 窗口运行独立的 wrapper，
+> 而 `BROWSER_POOL_MAX_INSTANCES` 只限制该 wrapper。若要在**所有会话**间限制浏览器总数
+> （例如两个窗口合计最多 12 个），在每个会话的配置里都设置相同的 `BROWSER_POOL_GLOBAL_MAX`。
+> 槽位通过带锁保护的计数器文件（`~/.browser-pool/global-count`）统计，实例关闭或
+> wrapper 优雅退出时会自动归还。
+
 ## 🔍 工作原理
 
 1. 收到任何浏览器工具调用 → wrapper 提取 `_agent_id`（默认 `"default"`）
 2. 查按 agent 的分配表 → 实例存活则复用
-3. 没有则：找空闲端口 → 启动本地 `@playwright/mcp` CLI（`node cli.js --port X --isolated`）
+3. 没有则：检查全局上限（`BROWSER_POOL_GLOBAL_MAX`）→ 找空闲端口 → 启动本地 `@playwright/mcp` CLI（`node cli.js --port X --isolated`）
 4. 调用期间将实例标记为 `busy`，驱逐逻辑不会杀掉正在执行的调用
 5. 池满了？只驱逐**空闲**实例（最旧优先）；全部忙碌则最多等待 60 秒
-6. 空闲超过 30 分钟 → 自动关闭；wrapper 启动时扫描清理孤儿实例
+6. 空闲超过 30 分钟 → 自动关闭；wrapper 启动时扫描清理孤儿实例（带 PPID 保护，不会误杀其他存活会话的浏览器）
+7. 全局槽位：拉起前占用、实例关闭或 wrapper 优雅退出时归还
 
 ## 📦 依赖
 

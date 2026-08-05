@@ -25,6 +25,7 @@ const { SSEClientTransport } = require('@modelcontextprotocol/sdk/client/sse.js'
 const { z } = require('zod');
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 
 // ---------------------------------------------------------------------------
@@ -51,6 +52,13 @@ function warn(msg) {
 const BASE_PORT           = parseInt(process.env.BROWSER_POOL_BASE_PORT, 10) || 9000;
 const MAX_INSTANCES       = parseInt(process.env.BROWSER_POOL_MAX_INSTANCES, 10) || 10;
 const INSTANCE_TIMEOUT_MS = parseInt(process.env.BROWSER_POOL_INSTANCE_TIMEOUT_MS, 10) || (30 * 60 * 1000);
+// 全局实例上限：跨所有 wrapper 会话共享（0 或未设置 = 不启用全局限制）
+const GLOBAL_MAX = parseInt(process.env.BROWSER_POOL_GLOBAL_MAX, 10) || 0;
+
+// 全局计数状态文件目录（跨会话共享）
+const STATE_DIR = path.join(os.homedir(), '.browser-pool');
+const GLOBAL_COUNT_FILE = path.join(STATE_DIR, 'global-count');
+const GLOBAL_LOCK_FILE = path.join(STATE_DIR, 'global.lock');
 
 // ---------------------------------------------------------------------------
 // 全局状态
@@ -75,6 +83,81 @@ const stripAgentId = (args) => {
   const { _agent_id, ...rest } = args;
   return rest;
 };
+
+// ---------------------------------------------------------------------------
+// 全局实例计数（跨会话共享上限）
+// ---------------------------------------------------------------------------
+
+/**
+ * 获取全局互斥锁（通过独占创建锁文件实现跨进程原子性）。
+ * 最多等待 10 秒，超时抛错。
+ */
+async function acquireGlobalLock() {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const deadline = Date.now() + 10000;
+  while (true) {
+    try {
+      const fd = fs.openSync(GLOBAL_LOCK_FILE, 'wx'); // 独占创建，已存在则抛错
+      fs.closeSync(fd);
+      return;
+    } catch (e) {
+      if (Date.now() > deadline) {
+        throw new Error('等待全局锁超时（可能有崩溃残留的锁文件）');
+      }
+      await new Promise(r => setTimeout(r, 50));
+    }
+  }
+}
+
+/** 释放全局互斥锁。 */
+function releaseGlobalLock() {
+  try { fs.unlinkSync(GLOBAL_LOCK_FILE); } catch (e) { /* 锁已不存在 */ }
+}
+
+/** 读取全局已使用实例数。 */
+function readGlobalCount() {
+  try {
+    const raw = fs.readFileSync(GLOBAL_COUNT_FILE, 'utf8').trim();
+    return parseInt(raw, 10) || 0;
+  } catch (e) {
+    return 0; // 文件不存在 → 0
+  }
+}
+
+/** 写入全局已使用实例数。 */
+function writeGlobalCount(count) {
+  fs.writeFileSync(GLOBAL_COUNT_FILE, String(count), 'utf8');
+}
+
+/**
+ * 尝试占用一个全局实例槽位。
+ * 未启用全局上限时直接返回 true。
+ * @returns {boolean} 是否成功占用（false = 已达到全局上限）
+ */
+async function tryAcquireGlobalSlot() {
+  if (!GLOBAL_MAX) return true;
+  await acquireGlobalLock();
+  try {
+    const count = readGlobalCount();
+    if (count >= GLOBAL_MAX) return false;
+    writeGlobalCount(count + 1);
+    return true;
+  } finally {
+    releaseGlobalLock();
+  }
+}
+
+/** 归还一个全局实例槽位（启动时/退出时都要调用）。 */
+async function releaseGlobalSlot() {
+  if (!GLOBAL_MAX) return;
+  await acquireGlobalLock();
+  try {
+    const count = readGlobalCount();
+    writeGlobalCount(Math.max(0, count - 1));
+  } finally {
+    releaseGlobalLock();
+  }
+}
 
 /** 检查指定 TCP 端口是否已被占用。 */
 function isPortInUse(port) {
@@ -243,6 +326,12 @@ async function getOrCreateInstance(agentId) {
   if (attempts >= 100) throw new Error('范围内无可用端口');
   nextPort = port + 1;
 
+  // 全局上限检查：跨所有 wrapper 会话共享。达到上限则拒绝拉起。
+  const slotOk = await tryAcquireGlobalSlot();
+  if (!slotOk) {
+    throw new Error(`全局浏览器实例已达上限（${GLOBAL_MAX}）。请稍后重试，或调大 BROWSER_POOL_GLOBAL_MAX。`);
+  }
+
   log(`[pool] 为 agent "${agentId}" 在端口 ${port} 拉起 Playwright`);
 
   // 启动本地安装的 @playwright/mcp CLI。使用本地二进制（而非
@@ -257,6 +346,11 @@ async function getOrCreateInstance(agentId) {
   proc.stderr.on('data', d => console.error(`[pw:${port}:err] ${d.toString().trim()}`));
   proc.on('exit', code => {
     console.error(`[pool] 端口 ${port} 已退出 (code=${code})`);
+    const inst = instances.get(port);
+    if (inst && !inst.slotReturned) {
+      inst.slotReturned = true;
+      releaseGlobalSlot(); // 归还全局槽位
+    }
     instances.delete(port);
     for (const [aid, a] of agentAssignments) {
       if (a.port === port) agentAssignments.delete(aid);
@@ -266,7 +360,7 @@ async function getOrCreateInstance(agentId) {
   await waitForServer(port);
   const client = await createMcpClient(port);
 
-  instances.set(port, { process: proc, client, lastUsed: Date.now(), agentId, busy: 0 });
+  instances.set(port, { process: proc, client, lastUsed: Date.now(), agentId, busy: 0, slotReturned: false });
   const assignment = { port, client, hasActivePage: false, lastUsed: Date.now() };
   agentAssignments.set(agentId, assignment);
   return assignment;
@@ -279,6 +373,10 @@ async function killInstance(port) {
   log(`[pool] 关闭端口 ${port}（agent "${inst.agentId}"）`);
   try { await inst.client.close(); } catch (e) { /* 已关闭 */ }
   try { inst.process.kill(); } catch (e) { /* 已退出 */ }
+  if (!inst.slotReturned) {
+    inst.slotReturned = true;
+    releaseGlobalSlot(); // 归还全局槽位
+  }
   instances.delete(port);
 }
 
@@ -332,6 +430,8 @@ function getPoolStatus() {
         sessionId: HOST_SESSION_ID,
         totalInstances: instances.size,
         maxInstances: MAX_INSTANCES,
+        globalUsed: GLOBAL_MAX ? readGlobalCount() : null, // 全局已用（未启用时为 null）
+        globalMax: GLOBAL_MAX || null,                      // 全局上限（未启用时为 null）
         agents
       }, null, 2)
     }]
@@ -356,7 +456,11 @@ setInterval(() => {
 
 /**
  * 清理 wrapper 崩溃后遗留的孤儿 @playwright/mcp 进程。
- * 扫描池的端口范围，杀掉其中的 node.exe 监听进程。
+ *
+ * 跨会话安全：只杀「父进程已死」的真孤儿。
+ * 通过 PPID 判断 —— 若进程的父进程仍是活着的 node.exe（另一个活着的
+ * Claude Code 会话的 wrapper），则跳过，绝不误杀其他会话的浏览器。
+ *
  * 在 MCP 握手完成后于后台执行，避免阻塞启动。
  */
 function cleanupStaleInstances() {
@@ -379,12 +483,34 @@ function cleanupStaleInstances() {
     }
     for (const pid of pids) {
       try {
-        // 只杀 node.exe（playwright 实例都是 node 进程）
+        // 只处理 node.exe（playwright 实例都是 node 进程）
         const cl = execSync(`tasklist /FI "PID eq ${pid}" /FO CSV /NH`, { encoding: 'utf8', windowsHide: true });
-        if (/node\.exe/i.test(cl)) {
-          console.error(`[pool] 清理孤儿 playwright 进程 PID ${pid}（端口范围 ${portStart}-${portEnd}）`);
-          execSync(`taskkill /F /PID ${pid}`, { windowsHide: true, stdio: 'ignore' });
+        if (!/node\.exe/i.test(cl)) continue;
+
+        // 查询父进程 PID（wmic 查询失败时保守处理：不杀，避免误杀活跃实例）
+        let ppid = null;
+        try {
+          const wmicOut = execSync(
+            `wmic process where "processid=${pid}" get parentprocessid /value`,
+            { encoding: 'utf8', windowsHide: true }
+          );
+          const m = wmicOut.match(/ParentProcessId=(\d+)/i);
+          if (m) ppid = parseInt(m[1], 10);
+        } catch (e) {
+          warn(`无法查询 PID ${pid} 的父进程，跳过`);
+          continue;
         }
+
+        // 父进程还活着且是 node.exe → 属于另一个活跃的 wrapper 会话，跳过
+        if (ppid) {
+          try {
+            const parent = execSync(`tasklist /FI "PID eq ${ppid}" /FO CSV /NH`, { encoding: 'utf8', windowsHide: true });
+            if (/node\.exe/i.test(parent)) continue;
+          } catch (e) { /* 父进程已消失 → 是孤儿，继续往下杀 */ }
+        }
+
+        console.error(`[pool] 清理孤儿 playwright 进程 PID ${pid}（端口范围 ${portStart}-${portEnd}）`);
+        execSync(`taskkill /F /PID ${pid}`, { windowsHide: true, stdio: 'ignore' });
       } catch (e) { /* 进程已消失 */ }
     }
   } catch (e) {

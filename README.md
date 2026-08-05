@@ -74,6 +74,7 @@ npx playwright install chromium
       "env": {
         "BROWSER_POOL_BASE_PORT": "9000",
         "BROWSER_POOL_MAX_INSTANCES": "10",
+        "BROWSER_POOL_GLOBAL_MAX": "12",
         "BROWSER_POOL_INSTANCE_TIMEOUT_MS": "1800000",
         "BROWSER_POOL_DEBUG": "0"
       }
@@ -165,20 +166,29 @@ All config via environment variables in `~/.claude.json` — **no code changes n
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `BROWSER_POOL_BASE_PORT` | `9000` | Starting port for browser instances |
-| `BROWSER_POOL_MAX_INSTANCES` | `10` | Max concurrent browsers (≈300MB RAM each) |
+| `BROWSER_POOL_MAX_INSTANCES` | `10` | Max concurrent browsers **per wrapper** (≈300MB RAM each) |
+| `BROWSER_POOL_GLOBAL_MAX` | `0` (disabled) | **Global** max browsers across ALL wrapper sessions (multiple Claude Code windows). File-lock based counter in `~/.browser-pool/`. Set e.g. `12` to cap total instances across every session. |
 | `BROWSER_POOL_INSTANCE_TIMEOUT_MS` | `1800000` | Idle timeout (30 min) |
 | `BROWSER_POOL_DEBUG` | `0` | Set `1` for debug logging to `debug.log` |
 
 Changes take effect after restarting Claude Code.
 
+> 💡 **Global limit** (`BROWSER_POOL_GLOBAL_MAX`): each Claude Code window runs its own
+> wrapper, and `BROWSER_POOL_MAX_INSTANCES` limits only that wrapper. To cap browser
+> instances across ALL sessions (e.g. two windows must share a total of 12), set
+> `BROWSER_POOL_GLOBAL_MAX` to the same value in every session's config. Slots are
+> counted via a lock-protected counter file (`~/.browser-pool/global-count`) and are
+> released when instances close or the wrapper exits gracefully.
+
 ## 🔍 How It Works
 
 1. Any browser tool call arrives → wrapper extracts `_agent_id` (defaults to `"default"`)
 2. Looks up the per-agent assignment map → reuse existing browser if alive
-3. If none: find a free port → spawn local `@playwright/mcp` CLI (`node cli.js --port X --isolated`)
+3. If none: check the global limit (`BROWSER_POOL_GLOBAL_MAX`) → find a free port → spawn local `@playwright/mcp` CLI (`node cli.js --port X --isolated`)
 4. Mark the instance `busy` during the call, so eviction never kills an in-flight call
 5. Pool full? Evict only **idle** instances (oldest first); if all busy, wait up to 60s
-6. Idle > 30 min → auto-killed; wrapper startup scans for orphaned instances and cleans them
+6. Idle > 30 min → auto-killed; wrapper startup scans for orphaned instances and cleans them (PPID-guarded, never kills another live session's browsers)
+7. Global slot accounting: acquired before spawn, released when the instance closes or the wrapper exits gracefully
 
 ## 📦 Dependencies
 
