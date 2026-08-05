@@ -133,27 +133,35 @@ tools: mcp__playwright-pool__*, Read, Bash
 
 ## 🛠️ 工具列表
 
-所有工具都支持可选的 `_agent_id` 参数。
+所有工具都支持可选的 `_agent_id` 参数。与 `@playwright/mcp` v0.0.78 完全对齐。
+
+> ℹ️ **元素定位**：交互类工具使用 `target`（快照 ref 或 CSS 选择器）。
+> `ref` 参数作为 `target` 的别名被接受（Claude Code 客户端会映射为 ref 调用）。
 
 | 工具 | 说明 |
 |------|------|
 | `browser_navigate` | 导航到 URL |
-| `browser_navigate_back` / `browser_navigate_forward` | 前进 / 后退 |
+| `browser_navigate_back` | 后退 |
 | `browser_snapshot` | 页面可访问性快照（结构化，适合 LLM 阅读） |
-| `browser_take_screenshot` / `browser_screenshot` | 截图（PNG） |
+| `browser_take_screenshot` | 截图（PNG/JPEG） |
 | `browser_click` | 点击元素 |
 | `browser_type` | 输入文本 |
 | `browser_press_key` | 按键 |
 | `browser_hover` | 悬停元素 |
 | `browser_select_option` | 下拉选择 |
+| `browser_drag` / `browser_drop` | 拖拽 / 放下 |
 | `browser_evaluate` | 执行 JavaScript |
 | `browser_wait_for` | 等待条件 |
+| `browser_find` | 在页面快照中查找文本 |
+| `browser_fill_form` | 批量填写表单（JSON 数组：`{name, target, type, value}`） |
 | `browser_tabs` | 标签页管理 |
 | `browser_resize` | 调整窗口大小 |
 | `browser_handle_dialog` | 处理 alert/confirm 弹窗 |
 | `browser_file_upload` | 上传文件 |
 | `browser_console_messages` | 获取控制台日志 |
-| `browser_network_requests` | 获取网络请求 |
+| `browser_network_requests` / `browser_network_request` | 网络请求 |
+| `browser_mouse_move_xy` / `browser_mouse_click_xy` / `browser_mouse_drag_xy` / `browser_mouse_down` / `browser_mouse_up` / `browser_mouse_wheel` | 鼠标控制（屏幕坐标） |
+| `browser_run_code_unsafe` | 执行任意代码（危险） |
 | `browser_close` | 关闭该 agent 的浏览器 |
 | `pool_status` | 查看池状态（按 agent） |
 

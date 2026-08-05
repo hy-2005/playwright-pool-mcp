@@ -135,27 +135,35 @@ Use the same `_agent_id` for all calls within one worker.
 
 ## 🛠️ Tools
 
-All tools accept an optional `_agent_id` parameter.
+All tools accept an optional `_agent_id` parameter. Aligned 1:1 with `@playwright/mcp` v0.0.78.
+
+> ℹ️ **Element targeting**: interaction tools use `target` (snapshot ref or CSS selector).
+> The `ref` parameter is accepted as an alias for `target` (Claude Code's client maps it).
 
 | Tool | Description |
 |------|-------------|
 | `browser_navigate` | Navigate to a URL |
-| `browser_navigate_back` / `browser_navigate_forward` | History navigation |
+| `browser_navigate_back` | Go back |
 | `browser_snapshot` | Accessibility tree (LLM-friendly) |
-| `browser_take_screenshot` / `browser_screenshot` | Screenshot (PNG) |
+| `browser_take_screenshot` | Screenshot (PNG/JPEG) |
 | `browser_click` | Click element |
 | `browser_type` | Type text into element |
 | `browser_press_key` | Press keyboard key |
 | `browser_hover` | Hover element |
 | `browser_select_option` | Select dropdown option |
+| `browser_drag` / `browser_drop` | Drag & drop |
 | `browser_evaluate` | Run JavaScript |
 | `browser_wait_for` | Wait for condition |
+| `browser_find` | Find text in page snapshot |
+| `browser_fill_form` | Fill multiple form fields (JSON array of `{name, target, type, value}`) |
 | `browser_tabs` | Manage tabs |
 | `browser_resize` | Resize window |
 | `browser_handle_dialog` | Handle alert/confirm |
 | `browser_file_upload` | Upload files |
 | `browser_console_messages` | Get console logs |
-| `browser_network_requests` | Get network activity |
+| `browser_network_requests` / `browser_network_request` | Network activity |
+| `browser_mouse_move_xy` / `browser_mouse_click_xy` / `browser_mouse_drag_xy` / `browser_mouse_down` / `browser_mouse_up` / `browser_mouse_wheel` | Mouse control (screen coordinates) |
+| `browser_run_code_unsafe` | Run arbitrary code (dangerous) |
 | `browser_close` | Close browser for this agent |
 | `pool_status` | Pool status (per agent) |
 

@@ -159,13 +159,27 @@ async function releaseGlobalSlot() {
   }
 }
 
-/** 检查指定 TCP 端口是否已被占用。 */
+/**
+ * 检查指定 TCP 端口是否已被占用。
+ * 同时探测 IPv4 (127.0.0.1) 与 IPv6 ([::1])——上游 @playwright/mcp 可能绑定双栈，
+ * 只查 IPv4 会漏检 IPv6 监听。
+ */
 function isPortInUse(port) {
   return new Promise((resolve) => {
-    const s = net.createServer();
-    s.once('error', () => resolve(true));
-    s.once('listening', () => { s.close(); resolve(false); });
-    s.listen(port, '127.0.0.1');
+    let checked = 0;
+    let inUse = false;
+    const done = () => {
+      checked++;
+      if (checked >= 2) resolve(inUse);
+    };
+    const probe = (host) => {
+      const s = net.createServer();
+      s.once('error', () => { inUse = true; done(); });
+      s.once('listening', () => { s.close(); done(); });
+      s.listen(port, host);
+    };
+    probe('127.0.0.1');
+    probe('::1');
   });
 }
 
@@ -228,38 +242,55 @@ const _num  = (desc) => z.number().describe(desc);
 const _bool = (desc) => z.boolean().describe(desc);
 const _arr  = (desc) => z.array(z.string()).describe(desc);
 
+// 工具列表与上游 @playwright/mcp v0.0.78 完全对齐（参数名、必填项一致）。
+// 上游语义（来自官方 README）：
+//   - `target`: 页面快照中的元素引用（ref），或一个唯一的 CSS 选择器
+//   - `element`: 给人看的元素描述（用于权限确认），不是选择器
 const TOOL_DEFS = [
   // 导航
   { name: 'browser_navigate',         description: '导航到 URL',                                             props: { url: _str('目标 URL') } },
   { name: 'browser_navigate_back',    description: '后退',                                                   props: {} },
-  { name: 'browser_navigate_forward', description: '前进',                                                   props: {} },
 
   // 读取 / 快照
-  { name: 'browser_snapshot',         description: '获取页面可访问性快照（结构化，适合 LLM 阅读）',          props: {} },
-  { name: 'browser_take_screenshot',  description: '截图（默认 fullPage=false）',                            props: { fullPage: _bool('是否整页截图（默认 false）') } },
-  { name: 'browser_screenshot',       description: '截图（别名）',                                           props: { fullPage: _bool('是否整页截图（默认 false）') } },
-  { name: 'browser_console_messages', description: '获取控制台消息',                                         props: { level: _str('日志级别过滤') } },
-  { name: 'browser_network_requests', description: '获取网络请求活动',                                       props: {} },
-  { name: 'browser_get_url',          description: '获取当前页面 URL',                                       props: {} },
+  { name: 'browser_snapshot',         description: '获取页面可访问性快照（结构化，适合 LLM 阅读）',          props: { target: _str('元素引用（可选）').optional(), ref: _str('元素引用（与 target 等效）').optional() } },
+  { name: 'browser_take_screenshot',  description: '截图（type: png/jpeg，scale: css/device）',               props: { element: _str('元素描述（可选）').optional(), target: _str('元素引用或选择器（可选）').optional(), ref: _str('元素引用（与 target 等效）').optional(), type: _str('截图类型 png/jpeg').optional(), filename: _str('保存路径').optional(), fullPage: _bool('是否整页截图').optional(), scale: _str('缩放模式 css/device').optional() } },
+  { name: 'browser_console_messages', description: '获取控制台消息',                                         props: { level: _str('日志级别（必填）'), all: _bool('是否包含所有').optional(), filename: _str('保存路径').optional() } },
+  { name: 'browser_network_requests', description: '获取网络请求活动',                                       props: { static: _bool('是否包含静态资源（必填）'), filter: _str('过滤规则').optional(), filename: _str('保存路径').optional() } },
+  { name: 'browser_network_request',  description: '获取单个网络请求详情',                                    props: { index: _num('请求索引（必填）'), part: _str('请求部分').optional(), filename: _str('保存路径').optional() } },
 
-  // 交互
-  { name: 'browser_click',            description: '点击元素（element = a11y 引用，ref = CSS 选择器）',       props: { element: _str('可访问性树中的元素 id'), ref: _str('CSS 选择器兜底') } },
-  { name: 'browser_type',             description: '向元素输入文本',                                         props: { element: _str('元素'), ref: _str('CSS 选择器'), text: _str('要输入的文本'), submit: _bool('输入后按回车') } },
-  { name: 'browser_press_key',        description: '按下键盘按键',                                           props: { key: _str('键名，如 Enter') } },
-  { name: 'browser_hover',            description: '悬停在元素上',                                           props: { element: _str('元素'), ref: _str('CSS 选择器') } },
-  { name: 'browser_select_option',    description: '在下拉框中选择选项',                                     props: { element: _str('元素'), ref: _str('CSS 选择器'), values: _arr('要选中的值') } },
-  { name: 'browser_drag',             description: '把元素 A 拖到元素 B',                                    props: { start_selector: _str('起点 CSS 选择器'), end_selector: _str('终点 CSS 选择器') } },
-  { name: 'browser_drop',             description: '放下被拖拽的元素',                                       props: { selector: _str('CSS 选择器') } },
+  // 交互（target = 快照 ref 或 CSS 选择器；element = 人类可读描述）
+  // 注意：Claude Code 客户端对 playwright 工具会把 `target` 映射为 `ref` 调用，
+  // 因此每个工具同时声明 `ref`（与 target 等效），handler 中做兼容映射。
+  { name: 'browser_click',            description: '点击元素（target/ref = 快照 ref 或 CSS 选择器）',       props: { element: _str('元素描述（可选）').optional(), target: _str('快照 ref 或 CSS 选择器').optional(), ref: _str('元素引用（与 target 等效）').optional(), doubleClick: _bool('是否双击').optional(), button: _str('鼠标按钮').optional(), modifiers: _arr('修饰键').optional() } },
+  { name: 'browser_type',             description: '向元素输入文本（target/ref = 快照 ref 或 CSS 选择器）',  props: { element: _str('元素描述（可选）').optional(), target: _str('快照 ref 或 CSS 选择器').optional(), ref: _str('元素引用（与 target 等效）').optional(), text: _str('要输入的文本（必填）'), submit: _bool('输入后按回车').optional(), slowly: _bool('慢速输入').optional() } },
+  { name: 'browser_press_key',        description: '按下键盘按键',                                           props: { key: _str('键名，如 Enter（必填）') } },
+  { name: 'browser_hover',            description: '悬停在元素上',                                           props: { element: _str('元素描述（可选）').optional(), target: _str('快照 ref 或 CSS 选择器').optional(), ref: _str('元素引用（与 target 等效）').optional() } },
+  { name: 'browser_select_option',    description: '在下拉框中选择选项',                                     props: { element: _str('元素描述（可选）').optional(), target: _str('快照 ref 或 CSS 选择器').optional(), ref: _str('元素引用（与 target 等效）').optional(), values: _arr('要选中的值（必填）') } },
+  { name: 'browser_drag',             description: '把元素 A 拖到元素 B',                                    props: { startElement: _str('起点描述（可选）').optional(), startTarget: _str('起点 ref 或选择器').optional(), startRef: _str('起点引用（与 startTarget 等效）').optional(), endElement: _str('终点描述（可选）').optional(), endTarget: _str('终点 ref 或选择器').optional(), endRef: _str('终点引用（与 endTarget 等效）').optional() } },
+  { name: 'browser_drop',             description: '放下被拖拽的元素',                                       props: { element: _str('元素描述（可选）').optional(), target: _str('ref 或选择器').optional(), ref: _str('元素引用（与 target 等效）').optional(), paths: _arr('文件路径').optional(), data: _str('拖拽数据').optional() } },
 
   // JS / 等待
-  { name: 'browser_evaluate',         description: '在页面中执行 JavaScript（函数字符串）',                  props: { function: _str('要执行的 JS 函数/表达式') } },
-  { name: 'browser_wait_for',         description: '等待条件',                                               props: { time: _num('等待毫秒数'), text: _str('等待文本出现'), textGone: _str('等待文本消失') } },
+  { name: 'browser_evaluate',         description: '在页面中执行 JavaScript',                                props: { element: _str('元素描述（可选）').optional(), target: _str('元素引用或选择器').optional(), ref: _str('元素引用（与 target 等效）').optional(), function: _str('要执行的 JS 函数（必填）'), filename: _str('保存路径').optional() } },
+  { name: 'browser_wait_for',         description: '等待条件（time 为毫秒，三个参数至少传一个）',             props: { time: _num('等待毫秒数').optional(), text: _str('等待文本出现').optional(), textGone: _str('等待文本消失').optional() } },
 
-  // 标签页 / 窗口
-  { name: 'browser_tabs',             description: '管理标签页（action: list|new|close|select）',            props: { action: _str('list|new|close|select'), index: _num('标签页索引') } },
-  { name: 'browser_resize',           description: '调整浏览器窗口大小',                                     props: { width: _num('宽度'), height: _num('高度') } },
-  { name: 'browser_handle_dialog',    description: '处理 alert/confirm 弹窗',                                props: { accept: _bool('接受或拒绝'), promptText: _str('prompt 弹窗的输入文本') } },
+  // 鼠标（屏幕坐标）
+  { name: 'browser_mouse_move_xy',    description: '鼠标移动到屏幕坐标',                                     props: { x: _num('X 坐标（必填）'), y: _num('Y 坐标（必填）') } },
+  { name: 'browser_mouse_click_xy',   description: '鼠标点击屏幕坐标',                                       props: { x: _num('X 坐标（必填）'), y: _num('Y 坐标（必填）'), button: _str('鼠标按钮').optional(), clickCount: _num('点击次数').optional(), delay: _num('点击间隔').optional() } },
+  { name: 'browser_mouse_drag_xy',    description: '鼠标拖拽（坐标）',                                       props: { startX: _num('起点 X（必填）'), startY: _num('起点 Y（必填）'), endX: _num('终点 X（必填）'), endY: _num('终点 Y（必填）') } },
+  { name: 'browser_mouse_down',       description: '鼠标按下',                                               props: { button: _str('鼠标按钮').optional() } },
+  { name: 'browser_mouse_up',         description: '鼠标松开',                                               props: { button: _str('鼠标按钮').optional() } },
+  { name: 'browser_mouse_wheel',      description: '鼠标滚轮',                                               props: { deltaX: _num('X 滚动量（必填）'), deltaY: _num('Y 滚动量（必填）') } },
+
+  // 标签页 / 窗口 / 表单
+  { name: 'browser_tabs',             description: '管理标签页（action: list|new|close|select）',            props: { action: _str('list|new|close|select（必填）'), index: _num('标签页索引').optional(), url: _str('新标签页 URL').optional() } },
+  { name: 'browser_resize',           description: '调整浏览器窗口大小',                                     props: { width: _num('宽度（必填）'), height: _num('高度（必填）') } },
+  { name: 'browser_handle_dialog',    description: '处理 alert/confirm 弹窗',                                props: { accept: _bool('接受或拒绝（必填）'), promptText: _str('prompt 弹窗的输入文本').optional() } },
   { name: 'browser_file_upload',      description: '上传文件',                                               props: { paths: _arr('要上传的文件路径') } },
+  { name: 'browser_find',             description: '在页面中查找文本',                                       props: { text: _str('要查找的文本').optional(), regex: _str('正则表达式').optional() } },
+  { name: 'browser_fill_form',        description: '批量填写表单（fields: JSON 数组字符串，每项 {"name":"字段名","target":"选择器","type":"textbox|checkbox|radio|combobox|...","value":"值"}）', props: { fields: _str('字段数组 JSON 字符串（必填）') } },
+
+  // 高级
+  { name: 'browser_run_code_unsafe',  description: '在页面上下文执行任意代码（危险，谨慎使用）',             props: { code: _str('要执行的代码').optional(), filename: _str('保存路径').optional() } },
 
   // 生命周期
   { name: 'browser_close',            description: '关闭该 agent 的浏览器',                                  props: {} },
@@ -534,10 +565,33 @@ async function main() {
       const agentId = getAgentId(args);
       const pwArgs = stripAgentId(args);
 
-      // @playwright/mcp 要求 fullPage 必须存在，这里默认补 false。
-      if ((tName === 'browser_take_screenshot' || tName === 'browser_screenshot')
-          && pwArgs.fullPage === undefined) {
-        pwArgs.fullPage = false;
+      // 客户端兼容：Claude Code 对 playwright 工具把 `target` 映射为 `ref` 调用，
+      // 这里把 ref 映射回上游认识的 target，保证两端都能调通。
+      if (pwArgs.ref !== undefined && pwArgs.target === undefined) pwArgs.target = pwArgs.ref;
+      delete pwArgs.ref;
+      if (pwArgs.startRef !== undefined && pwArgs.startTarget === undefined) pwArgs.startTarget = pwArgs.startRef;
+      delete pwArgs.startRef;
+      if (pwArgs.endRef !== undefined && pwArgs.endTarget === undefined) pwArgs.endTarget = pwArgs.endRef;
+      delete pwArgs.endRef;
+      // fill_form 的 fields 客户端传 JSON 字符串，上游要求数组，这里解析转换。
+      if (tName === 'browser_fill_form' && typeof pwArgs.fields === 'string') {
+        try {
+          const parsed = JSON.parse(pwArgs.fields);
+          pwArgs.fields = Array.isArray(parsed) ? parsed : [parsed];
+        } catch (e) {
+          return { content: [{ type: 'text', text: `fields 不是合法 JSON: ${e.message}` }], isError: true };
+        }
+      }
+
+      // 上游 @playwright/mcp 要求部分参数必填，这里补默认值，避免客户端漏传报错。
+      if (tName === 'browser_take_screenshot') {
+        if (pwArgs.type === undefined) pwArgs.type = 'png';
+        if (pwArgs.scale === undefined) pwArgs.scale = 'css'; // 上游枚举: css|device
+        if (pwArgs.fullPage === undefined) pwArgs.fullPage = false;
+      } else if (tName === 'browser_console_messages' && pwArgs.level === undefined) {
+        pwArgs.level = 'info'; // 上游合法值: error|warning|info|debug
+      } else if (tName === 'browser_network_requests' && pwArgs.static === undefined) {
+        pwArgs.static = false;
       }
 
       const isCreator = PAGE_CREATORS.has(tName);
