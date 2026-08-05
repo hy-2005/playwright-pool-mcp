@@ -1,13 +1,13 @@
 {
-  "name": "playwright-pool-mcp",
+  "name": "playwright-pool-script",
   "version": "1.1.0",
   "description": "Dynamic Playwright browser pool MCP server - spawns isolated browser instances per agent, enabling concurrent browser automation for Claude Code subagents and multi-session workflows",
-  "main": "index.js",
+  "main": "playwright-pool-script.js",
   "bin": {
-    "playwright-pool-mcp": "./index.js"
+    "playwright-pool-script": "./playwright-pool-script.js"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node playwright-pool-script.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.2",

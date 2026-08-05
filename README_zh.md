@@ -68,7 +68,7 @@ npx playwright install chromium
     "playwright-pool": {
       "type": "stdio",
       "command": "node",
-      "args": ["/path/to/playwright-pool-mcp/index.js"],
+      "args": ["/path/to/playwright-pool-mcp/playwright-pool-script.js"],
       "env": {
         "BROWSER_POOL_BASE_PORT": "9000",
         "BROWSER_POOL_MAX_INSTANCES": "10",
