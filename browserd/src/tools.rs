@@ -213,13 +213,26 @@ pub fn definitions() -> Value {
             "browser_lease",
             "Manage leases (isolated browser contexts): open | close | list. Use one lease per agent to isolate cookies, storage and pages.",
             json!({
-                "action": text_prop("list (default) | open | close"),
+                "action": text_prop("list (default) | open | close | freeze (pause JS, keep memory) | hibernate (export storage state and close the context) | wake | reset (fresh context)"),
                 "name": text_prop("Lease name"),
                 "viewport": json!({
                     "type": "object",
                     "properties": { "width": num_prop("Viewport width"), "height": num_prop("Viewport height") },
                     "description": "Optional viewport for action=open"
                 }),
+                "lease": lease_prop()
+            }),
+            json!([])
+        ),
+        tool(
+            "browser_observe",
+            "Read buffered page telemetry instead of re-running JS: kind=console (level threshold debug|info|warning|error), pageerror, network (static=false hides assets, filter is a URL substring), downloads. Buffers are per lease and reset on navigation.",
+            json!({
+                "kind": text_prop("console (default) | pageerror | network | downloads"),
+                "level": text_prop("console threshold: debug | info (default) | warning | error"),
+                "filter": text_prop("URL substring filter for kind=network"),
+                "static": bool_prop("Include static assets in network output (default false)"),
+                "limit": num_prop("Max items to return (default 50)"),
                 "lease": lease_prop()
             }),
             json!([])
@@ -285,6 +298,7 @@ fn call_browser(ctx: &Arc<Ctx>, name: &str, args: Value) -> ToolResult {
         "browser_modal" => ("modal", args_modal(&args)),
         "browser_screenshot" => ("screenshot", args_screenshot(&args)),
         "browser_wait_for" => ("wait", args_wait(&args)),
+        "browser_observe" => ("observe", args_observe(&args)),
         other => return Err(format!("unknown tool: {}", other)),
     };
     let data = ctx.request(op, &lease, payload)?;
@@ -327,6 +341,13 @@ fn call_lease(ctx: &Arc<Ctx>, args: Value) -> ToolResult {
             let data = ctx.request("lease.close", &name, json!({}))?;
             Ok((format!("[{}] lease closed", name), data, None))
         }
+        "freeze" | "hibernate" | "wake" | "reset" => {
+            let name = ctx.resolve_lease(&args, false)?;
+            let op = format!("lease.{}", action);
+            let data = ctx.request(&op, &name, json!({}))?;
+            let text = format!("[{}] {} -> {}\n{}", name, action, action, digest("browser_lease", &name, &data));
+            Ok((text, data, None))
+        }
         _ => {
             let data = ctx.request("lease.list", "", json!({}))?;
             let mut text = String::from("leases:");
@@ -367,13 +388,15 @@ fn call_status(ctx: &Arc<Ctx>, _args: Value) -> ToolResult {
         }
         for item in leases {
             text.push_str(&format!(
-                "- {} pages={} url={} title={:?} snapshot={}ms console={} dialog={}\n",
+                "- {} [{}] pages={} url={} title={:?} snapshot={}ms console={} net={} dialog={}\n",
                 item.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                item.get("state").and_then(|v| v.as_str()).unwrap_or("active"),
                 item.get("pages").and_then(|v| v.as_u64()).unwrap_or(0),
                 item.get("url").and_then(|v| v.as_str()).unwrap_or(""),
                 item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
                 item.get("snapshotCostMs").and_then(|v| v.as_u64()).unwrap_or(0),
-                item.get("consoleErrors").and_then(|v| v.as_u64()).unwrap_or(0),
+                item.get("console").and_then(|v| v.as_u64()).unwrap_or(0),
+                item.get("network").and_then(|v| v.as_u64()).unwrap_or(0),
                 !item.get("dialog").map(|v| v.is_null()).unwrap_or(true)
             ));
         }
@@ -503,6 +526,16 @@ fn args_screenshot(args: &Value) -> Value {
     })
 }
 
+fn args_observe(args: &Value) -> Value {
+    json!({
+        "kind": args.get("kind").and_then(|v| v.as_str()).unwrap_or("console"),
+        "level": args.get("level").and_then(|v| v.as_str()),
+        "filter": args.get("filter").and_then(|v| v.as_str()),
+        "static": args.get("static").and_then(|v| v.as_bool()).unwrap_or(false),
+        "limit": args.get("limit").and_then(|v| v.as_u64())
+    })
+}
+
 fn args_wait(args: &Value) -> Value {
     json!({
         "text": args.get("text").and_then(|v| v.as_str()),
@@ -595,6 +628,86 @@ fn digest(tool: &str, lease: &str, data: &Value) -> String {
                 out.push_str(&format!("\n{} snapshot: {} refs | {} lines | {} ms\n", mode, refs, lines, sms));
                 out.push_str(snapshot.get("yaml").and_then(|v| v.as_str()).unwrap_or(""));
                 out.push('\n');
+            }
+        }
+    }
+    if let Some(console) = data.get("console") {
+        out.push_str(&format!(
+            "\nconsole: {} total, showing {}\n",
+            console.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+            console.get("shown").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        if let Some(items) = console.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                out.push_str(&format!(
+                    "[{}] {}{}\n",
+                    item.get("type").and_then(|v| v.as_str()).unwrap_or("log"),
+                    item.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("url")
+                        .and_then(|v| v.as_str())
+                        .filter(|url| !url.is_empty())
+                        .map(|url| format!(" @ {}", url))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if let Some(errors) = data.get("pageErrors") {
+        out.push_str(&format!(
+            "\npage errors: {} total, showing {}\n",
+            errors.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+            errors.get("shown").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        if let Some(items) = errors.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                out.push_str(&format!(
+                    "! {}\n",
+                    item.get("message").and_then(|v| v.as_str()).unwrap_or("error")
+                ));
+            }
+        }
+    }
+    if let Some(network) = data.get("network") {
+        out.push_str(&format!(
+            "\nnetwork: {} total, showing {}\n",
+            network.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+            network.get("shown").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        if let Some(items) = network.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                out.push_str(&format!(
+                    "{} {} => {} {}{}\n",
+                    item.get("method").and_then(|v| v.as_str()).unwrap_or("GET"),
+                    item.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("status")
+                        .and_then(|v| v.as_u64())
+                        .map(|status| status.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    item.get("ms")
+                        .and_then(|v| v.as_u64())
+                        .map(|ms| format!("{}ms", ms))
+                        .unwrap_or_default(),
+                    item.get("failure")
+                        .and_then(|v| v.as_str())
+                        .map(|failure| format!(" FAILED {}", failure))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if let Some(downloads) = data.get("downloads") {
+        out.push_str(&format!(
+            "\ndownloads: {} total, showing {}\n",
+            downloads.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+            downloads.get("shown").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        if let Some(items) = downloads.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                out.push_str(&format!(
+                    "- {} <- {}\n",
+                    item.get("filename").and_then(|v| v.as_str()).unwrap_or("download"),
+                    item.get("url").and_then(|v| v.as_str()).unwrap_or("")
+                ));
             }
         }
     }

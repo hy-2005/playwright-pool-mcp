@@ -61,6 +61,7 @@ const channel = process.env.BROWSERD_CHANNEL || undefined;
 
 const leases = new Map();
 const queues = new Map();
+const pendingOps = new Map();
 let browser = null;
 let browserInfo = null;
 let launching = null;
@@ -132,6 +133,20 @@ async function ensureBrowser() {
   return launching;
 }
 
+function pushRing(ring, entry, limit) {
+  ring.push(entry);
+  const max = limit || 300;
+  if (ring.length > max) ring.splice(0, ring.length - max);
+}
+
+function findNetworkEntry(lease, url) {
+  for (let index = lease.network.length - 1; index >= 0; index -= 1) {
+    const entry = lease.network[index];
+    if (entry.url === url && entry.ms === undefined) return entry;
+  }
+  return null;
+}
+
 function attachPage(lease, page) {
   page.on('dialog', (dialog) => {
     lease.dialog = {
@@ -144,18 +159,53 @@ function attachPage(lease, page) {
   });
   page.on('console', (msg) => {
     if (msg.type() === 'error') lease.consoleErrors += 1;
+    pushRing(lease.console, {
+      type: msg.type(),
+      text: msg.text(),
+      location: msg.location(),
+    });
+  });
+  page.on('pageerror', (error) => {
+    pushRing(lease.pageErrors, { message: String((error && error.message) || error) });
+  });
+  page.on('download', (download) => {
+    pushRing(lease.downloads, {
+      url: download.url(),
+      filename: download.suggestedFilename(),
+      at: now(),
+    });
   });
   page.on('request', (request) => {
     lease.requests.add(request);
     lease.lastActivity = now();
+    pushRing(lease.network, {
+      method: request.method(),
+      url: request.url(),
+      resourceType: request.resourceType(),
+      startedAt: now(),
+    });
+  });
+  page.on('response', (response) => {
+    const entry = findNetworkEntry(lease, response.url());
+    if (entry) {
+      entry.status = response.status();
+      entry.ms = now() - entry.startedAt;
+    }
   });
   page.on('requestfinished', (request) => {
     lease.requests.delete(request);
     lease.lastActivity = now();
+    const entry = findNetworkEntry(lease, request.url());
+    if (entry) entry.ms = now() - entry.startedAt;
   });
   page.on('requestfailed', (request) => {
     lease.requests.delete(request);
     lease.lastActivity = now();
+    const entry = findNetworkEntry(lease, request.url());
+    if (entry) {
+      entry.failure = request.failure() ? request.failure().errorText : 'failed';
+      entry.ms = now() - entry.startedAt;
+    }
   });
   page.on('framenavigated', (frame) => {
     if (frame === page.mainFrame()) {
@@ -171,7 +221,14 @@ function attachPage(lease, page) {
 
 async function ensureLease(name, options) {
   const existing = leases.get(name);
-  if (existing && existing.alive) return existing;
+  if (existing && existing.hibernated) {
+    return wakeLease(existing);
+  }
+  if (existing && existing.alive) {
+    if (existing.frozen) await unfreezeLease(existing);
+    existing.lastActivity = now();
+    return existing;
+  }
   const activeBrowser = await ensureBrowser();
   const viewport = (options && options.viewport) || DEFAULT_VIEWPORT;
   const context = await activeBrowser.newContext({ viewport, ignoreHTTPSErrors: true });
@@ -180,12 +237,22 @@ async function ensureLease(name, options) {
     name,
     ctx: context,
     page,
+    viewport,
     alive: true,
     openedAt: now(),
     snapshotCostMs: null,
     consoleErrors: 0,
     requests: new Set(),
+    console: [],
+    network: [],
+    pageErrors: [],
+    downloads: [],
     lastActivity: now(),
+    busy: 0,
+    frozen: false,
+    hibernated: false,
+    state: null,
+    cdp: null,
     dialog: null,
     dialogHandle: null,
     crashed: false,
@@ -196,6 +263,101 @@ async function ensureLease(name, options) {
   log('lease opened ' + name + ' ' + JSON.stringify(viewport));
   return lease;
 }
+
+const FREEZE_AFTER_MS = Number(process.env.BROWSERD_IDLE_FREEZE_MS || 300000);
+const HIBERNATE_AFTER_MS = Number(process.env.BROWSERD_IDLE_HIBERNATE_MS || 1800000);
+const LIFECYCLE_TICK_MS = Number(process.env.BROWSERD_LIFECYCLE_TICK_MS || 15000);
+
+async function freezeLease(lease) {
+  if (lease.frozen || lease.hibernated || !lease.page) return false;
+  try {
+    if (!lease.cdp) lease.cdp = await lease.ctx.newCDPSession(lease.page);
+    await lease.cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+    lease.frozen = true;
+    log('lease frozen ' + lease.name);
+    return true;
+  } catch (error) {
+    log('freeze failed ' + lease.name + ': ' + String((error && error.message) || error));
+    return false;
+  }
+}
+
+async function unfreezeLease(lease) {
+  if (!lease.frozen) return;
+  try {
+    if (!lease.cdp) lease.cdp = await lease.ctx.newCDPSession(lease.page);
+    await lease.cdp.send('Page.setWebLifecycleState', { state: 'active' });
+  } catch (error) {
+    log('unfreeze failed ' + lease.name + ': ' + String((error && error.message) || error));
+  }
+  lease.frozen = false;
+}
+
+async function hibernateLease(lease) {
+  if (lease.hibernated || !lease.page) return false;
+  const url = lease.page.url();
+  let storage = null;
+  try {
+    storage = await lease.ctx.storageState();
+  } catch (error) {
+    log('storageState failed ' + lease.name + ': ' + String((error && error.message) || error));
+  }
+  try {
+    await lease.ctx.close();
+  } catch (error) {
+    log('hibernate close failed ' + lease.name + ': ' + String((error && error.message) || error));
+  }
+  lease.state = { url, storage };
+  lease.hibernated = true;
+  lease.frozen = false;
+  lease.cdp = null;
+  lease.ctx = null;
+  lease.page = null;
+  lease.requests.clear();
+  log('lease hibernated ' + lease.name + ' ' + url);
+  return true;
+}
+
+async function wakeLease(lease) {
+  const activeBrowser = await ensureBrowser();
+  const state = lease.state || {};
+  const options = { viewport: lease.viewport || DEFAULT_VIEWPORT, ignoreHTTPSErrors: true };
+  if (state.storage && state.storage.cookies && state.storage.origins) options.storageState = state.storage;
+  const context = await activeBrowser.newContext(options);
+  const page = await context.newPage();
+  lease.ctx = context;
+  lease.page = page;
+  lease.hibernated = false;
+  lease.alive = true;
+  lease.frozen = false;
+  lease.cdp = null;
+  lease.console = [];
+  lease.network = [];
+  lease.pageErrors = [];
+  lease.requests = new Set();
+  lease.lastActivity = now();
+  attachPage(lease, page);
+  await installObservers(context, page);
+  if (state.url && state.url !== 'about:blank') {
+    await page.goto(state.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  }
+  log('lease woken ' + lease.name + ' ' + (state.url || ''));
+  return lease;
+}
+
+setInterval(() => {
+  for (const lease of leases.values()) {
+    if (!lease.alive || lease.hibernated) continue;
+    if ((pendingOps.get(lease.name) || 0) > 0) continue;
+    const idle = now() - lease.lastActivity;
+    if (idle >= HIBERNATE_AFTER_MS) {
+      hibernateLease(lease).catch(() => {});
+    } else if (idle >= FREEZE_AFTER_MS && !lease.frozen) {
+      freezeLease(lease).catch(() => {});
+    }
+  }
+}, LIFECYCLE_TICK_MS).unref();
+
 
 const OBSERVER_SCRIPT = () => {
   if (typeof window.__browserdDirty === 'number') return;
@@ -599,14 +761,52 @@ ops['lease.close'] = async (name) => {
   return { closed: true, leases: leases.size };
 };
 
+ops['lease.freeze'] = async (name) => {
+  const lease = await ensureLease(name);
+  const frozen = await freezeLease(lease);
+  const data = await pageState(lease);
+  data.lifecycle = frozen ? 'frozen' : 'unchanged';
+  return data;
+};
+
+ops['lease.hibernate'] = async (name) => {
+  const lease = await ensureLease(name);
+  const hibernated = await hibernateLease(lease);
+  return { hibernated, leases: leases.size, state: lease.state ? { url: lease.state.url } : null };
+};
+
+ops['lease.wake'] = async (name) => {
+  const existing = leases.get(name);
+  if (!existing) throw new Error('unknown lease: ' + name);
+  await ensureLease(name);
+  const data = await pageState(leases.get(name));
+  return data;
+};
+
+ops['lease.reset'] = async (name) => {
+  const existing = leases.get(name);
+  if (existing && existing.ctx) {
+    try {
+      await existing.ctx.close();
+    } catch (error) {
+      log('reset close failed: ' + String((error && error.message) || error));
+    }
+  }
+  leases.delete(name);
+  const lease = await ensureLease(name);
+  const data = await pageState(lease);
+  return data;
+};
+
 ops['lease.list'] = async () => {
   const out = [];
   for (const lease of leases.values()) {
     out.push({
       name: lease.name,
-      url: lease.page.url(),
-      pages: lease.ctx.pages().length,
+      url: lease.page ? lease.page.url() : (lease.state && lease.state.url) || '',
+      pages: lease.ctx ? lease.ctx.pages().length : 0,
       alive: lease.alive,
+      state: lease.hibernated ? 'hibernated' : lease.frozen ? 'frozen' : 'active',
     });
   }
   return { leases: out };
@@ -615,17 +815,20 @@ ops['lease.list'] = async () => {
 ops.status = async () => {
   const out = [];
   for (const lease of leases.values()) {
-    const title = await withTimeout(lease.page.title(), 1200, '');
+    const title = lease.page ? await withTimeout(lease.page.title(), 1200, '') : '';
     out.push({
       name: lease.name,
-      url: lease.page.url(),
+      url: lease.page ? lease.page.url() : (lease.state && lease.state.url) || '',
       title,
-      pages: lease.ctx.pages().length,
+      pages: lease.ctx ? lease.ctx.pages().length : 0,
       openedMs: now() - lease.openedAt,
       snapshotCostMs: lease.snapshotCostMs,
       consoleErrors: lease.consoleErrors,
       inflight: lease.requests.size,
       dialog: lease.dialog,
+      state: lease.hibernated ? 'hibernated' : lease.frozen ? 'frozen' : 'active',
+      console: lease.console.length,
+      network: lease.network.length,
     });
   }
   return { browser: browserInfo, leases: out, node: process.version, pid: process.pid };
@@ -1001,6 +1204,63 @@ ops.act = async (name, args) => {
   return data;
 };
 
+const CONSOLE_LEVELS = { debug: 0, info: 1, warning: 2, error: 3 };
+
+ops.observe = async (name, args) => {
+  const lease = await ensureLease(name);
+  const data = await pageState(lease);
+  const kind = args.kind || 'console';
+  const limit = Math.max(1, Math.min(Number(args.limit) || 50, 200));
+  if (kind === 'console') {
+    const minimum = args.level && CONSOLE_LEVELS[args.level] !== undefined ? CONSOLE_LEVELS[args.level] : 1;
+    const items = lease.console
+      .filter((entry) => (CONSOLE_LEVELS[entry.type] === undefined ? 1 : CONSOLE_LEVELS[entry.type]) >= minimum)
+      .slice(-limit)
+      .map((entry) => ({
+        type: entry.type,
+        text: entry.text,
+        url: entry.location && entry.location.url ? entry.location.url : '',
+        line: entry.location && entry.location.lineNumber !== undefined ? entry.location.lineNumber : null,
+      }));
+    data.console = { total: lease.console.length, shown: items.length, items };
+  } else if (kind === 'pageerror' || kind === 'errors') {
+    const items = lease.pageErrors.slice(-limit);
+    data.pageErrors = { total: lease.pageErrors.length, shown: items.length, items };
+  } else if (kind === 'network') {
+    let items = lease.network;
+    if (args.filter) {
+      const needle = String(args.filter).toLowerCase();
+      items = items.filter((entry) => entry.url.toLowerCase().indexOf(needle) >= 0);
+    }
+    if (!args.static) {
+      items = items.filter(
+        (entry) =>
+          entry.resourceType === 'xhr' ||
+          entry.resourceType === 'fetch' ||
+          entry.resourceType === 'document' ||
+          (entry.status !== undefined && entry.status >= 400) ||
+          entry.failure
+      );
+    }
+    const shown = items.slice(-limit).map((entry) => ({
+      method: entry.method,
+      url: entry.url,
+      status: entry.status === undefined ? null : entry.status,
+      ms: entry.ms === undefined ? null : entry.ms,
+      resourceType: entry.resourceType,
+      failure: entry.failure || null,
+    }));
+    data.network = { total: lease.network.length, shown: shown.length, items: shown };
+  } else if (kind === 'downloads') {
+    const items = lease.downloads.slice(-limit);
+    data.downloads = { total: lease.downloads.length, shown: items.length, items };
+  } else {
+    throw new Error('unknown observe kind: ' + kind);
+  }
+  data.ms = 0;
+  return data;
+};
+
 function send(payload) {
   process.stdout.write(JSON.stringify(payload) + '\n');
 }
@@ -1015,6 +1275,7 @@ async function handle(message) {
     send({ id, ok: false, error: { code: 'unknown_op', message: 'unknown op: ' + op } });
     return;
   }
+  pendingOps.set(name, (pendingOps.get(name) || 0) + 1);
   try {
     const data = await serial(name, () => handler(name, args));
     send({ id, ok: true, data });
@@ -1022,6 +1283,10 @@ async function handle(message) {
     const text = String((error && error.message) || error).slice(0, 2000);
     log('op failed ' + op + ': ' + text);
     send({ id, ok: false, error: { code: 'engine_error', message: text } });
+  } finally {
+    pendingOps.set(name, Math.max(0, (pendingOps.get(name) || 1) - 1));
+    const current = leases.get(name);
+    if (current) current.lastActivity = now();
   }
 }
 
