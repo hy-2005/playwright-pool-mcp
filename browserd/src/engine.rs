@@ -27,14 +27,18 @@ pub fn ensure_engine_file() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn engine_dir() -> Result<PathBuf, String> {
+pub fn state_dir() -> Result<PathBuf, String> {
     let base = if cfg!(windows) {
         std::env::var("LOCALAPPDATA").map(PathBuf::from).map_err(|_| "LOCALAPPDATA is not set".to_string())?
     } else {
         let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
         PathBuf::from(home).join(".cache")
     };
-    Ok(base.join("browserd").join("engine"))
+    Ok(base.join("browserd"))
+}
+
+fn engine_dir() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join("engine"))
 }
 
 pub fn candidate_playwright_dirs() -> Vec<String> {

@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use crate::engine::Engine;
+use crate::backend::Backend;
 
 pub struct Ctx {
-    engine: OnceLock<Arc<Engine>>,
-    engine_lock: Mutex<()>,
+    backend: OnceLock<Arc<Backend>>,
+    backend_lock: Mutex<()>,
     pub leases: Mutex<Vec<String>>,
     pub out: Mutex<BufWriter<std::io::Stdout>>,
 }
@@ -15,29 +15,30 @@ pub struct Ctx {
 impl Ctx {
     pub fn new() -> Ctx {
         Ctx {
-            engine: OnceLock::new(),
-            engine_lock: Mutex::new(()),
+            backend: OnceLock::new(),
+            backend_lock: Mutex::new(()),
             leases: Mutex::new(Vec::new()),
             out: Mutex::new(BufWriter::new(std::io::stdout())),
         }
     }
 
-    /// Start the engine on first use so the MCP handshake never waits for it.
-    pub fn engine(&self) -> Result<Arc<Engine>, String> {
-        if let Some(existing) = self.engine.get() {
+    /// Connect to the shared daemon (or start an in-process engine) on first use,
+    /// so the MCP handshake never waits for the browser layer.
+    pub fn backend(&self) -> Result<Arc<Backend>, String> {
+        if let Some(existing) = self.backend.get() {
             return Ok(existing.clone());
         }
-        let _guard = self.engine_lock.lock().map_err(|_| "engine lock poisoned".to_string())?;
-        if let Some(existing) = self.engine.get() {
+        let _guard = self.backend_lock.lock().map_err(|_| "backend lock poisoned".to_string())?;
+        if let Some(existing) = self.backend.get() {
             return Ok(existing.clone());
         }
-        let started = Arc::new(Engine::start()?);
-        let _ = self.engine.set(started.clone());
+        let started = Arc::new(Backend::start()?);
+        let _ = self.backend.set(started.clone());
         Ok(started)
     }
 
     pub fn request(&self, op: &str, lease: &str, args: Value) -> Result<Value, String> {
-        self.engine()?.request(op, lease, args)
+        self.backend()?.request(op, lease, args)
     }
 
     pub fn remember_lease(&self, lease: &str) {
@@ -89,9 +90,14 @@ pub fn run() -> Result<(), String> {
     let prewarm = ctx.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        match prewarm.engine() {
-            Ok(engine) => eprintln!("[browserd] engine ready in {:?}: {}", started.elapsed(), engine.info()),
-            Err(error) => eprintln!("[browserd] engine prewarm failed: {}", error),
+        match prewarm.backend() {
+            Ok(backend) => eprintln!(
+                "[browserd] backend ready in {:?} ({}): {}",
+                started.elapsed(),
+                if backend.is_daemon() { "daemon" } else { "in-process" },
+                backend.info()
+            ),
+            Err(error) => eprintln!("[browserd] backend prewarm failed: {}", error),
         }
     });
 

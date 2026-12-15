@@ -5,6 +5,8 @@
 //
 // One engine process, one Chrome, one BrowserContext per lease.
 
+mod backend;
+mod daemon;
 mod engine;
 mod mcp;
 mod tools;
@@ -22,6 +24,24 @@ fn main() {
             }
         }
         "version" | "--version" | "-V" => println!("browserd {}", env!("CARGO_PKG_VERSION")),
+        "--daemon" => {
+            if let Err(error) = daemon::run_daemon() {
+                eprintln!("[browserd] daemon fatal: {}", error);
+                std::process::exit(1);
+            }
+        }
+        "status" => {
+            if let Err(error) = daemon::print_status() {
+                eprintln!("status failed: {}", error);
+                std::process::exit(1);
+            }
+        }
+        "stop" => {
+            if let Err(error) = daemon::stop_daemon() {
+                eprintln!("stop failed: {}", error);
+                std::process::exit(1);
+            }
+        }
         "engine" => match engine::ensure_engine_file() {
             Ok(p) => println!("{}", p.display()),
             Err(e) => {
@@ -31,7 +51,7 @@ fn main() {
         },
         "doctor" => doctor(),
         other => {
-            eprintln!("unknown command: {} (mcp | version | engine | doctor)", other);
+            eprintln!("unknown command: {} (mcp | status | stop | version | engine | doctor)", other);
             std::process::exit(2);
         }
     }

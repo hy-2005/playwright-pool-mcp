@@ -761,6 +761,17 @@ ops['lease.close'] = async (name) => {
   return { closed: true, leases: leases.size };
 };
 
+ops.shutdown = async () => {
+  log('shutdown requested');
+  try {
+    if (browser) await browser.close();
+  } catch (error) {
+    log('shutdown close failed: ' + String((error && error.message) || error));
+  }
+  setTimeout(() => process.exit(0), 20);
+  return { shuttingDown: true };
+};
+
 ops['lease.freeze'] = async (name) => {
   const lease = await ensureLease(name);
   const frozen = await freezeLease(lease);
