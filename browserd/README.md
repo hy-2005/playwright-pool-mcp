@@ -15,9 +15,14 @@
 ## 架构
 
 ```
-MCP client --stdio(JSON-RPC)--> browserd (Rust) --stdio(NDJSON)--> engine (node + playwright-core) --> Chrome
-                                                                  └── BrowserContext per lease
+MCP client --stdio(JSON-RPC)--> browserd shim (Rust) --tcp(127.0.0.1, token)--> browserd daemon (Rust)
+                                                                                       |--stdio(NDJSON)--> engine (node + playwright-core) --> Chrome
+                                                                                       └── BrowserContext per lease
 ```
+
+- 第一次启动会自动拉起常驻 daemon（端口和 token 写在 `%LOCALAPPDATA%\browserd\daemon.json`），之后每个 MCP 会话只是一个几 MB 的 shim，共享同一个 node 引擎和同一个 Chrome。
+- 客户端断开时 daemon 关闭该客户端的租约；长时间无客户端（默认 15 分钟）自动退出并回收浏览器。
+- `BROWSERD_NO_DAEMON=1` 可回退到“每个 MCP 进程自带引擎”的模式。
 
 - Rust 负责：MCP 协议、工具面、租约路由、摘要装配、超时、错误语义。
 - node 引擎负责：Chrome 生命周期、context/page、Playwright 的 aria 快照与可操作性。
@@ -32,6 +37,15 @@ cargo build --release
 ```
 
 产物：`browserd/target/release/browserd.exe`（约 3 MB，自带引擎脚本，不依赖 npm 包位置以外的文件）。
+
+## 命令行
+
+```powershell
+browserd.exe status   # 守护进程、Chrome、各租约状态（client/state/pages/console/net/url）
+browserd.exe stop     # 停止守护进程并回收浏览器
+browserd.exe doctor   # 自检：引擎脚本、node、playwright 搜索路径
+browserd.exe version
+```
 
 ## 接入
 
@@ -71,6 +85,8 @@ cargo build --release
 | `BROWSERD_IDLE_HIBERNATE_MS` | `1800000` | 空闲多久后休眠租约（导出 storage state 并关闭 context，释放约 70MB） |
 | `BROWSERD_LIFECYCLE_TICK_MS` | `15000` | 空闲检查间隔 |
 | `BROWSERD_CHROME_ARGS` | 空 | 追加 Chrome 启动参数 |
+| `BROWSERD_NO_DAEMON` | `0` | 1 = 不使用共享守护进程，每个 MCP 进程自带引擎 |
+| `BROWSERD_DAEMON_IDLE_MS` | `900000` | 无客户端多久后守护进程退出 |
 
 ## 工具（14 个，对比旧池 32 个 / 117 个参数）
 
