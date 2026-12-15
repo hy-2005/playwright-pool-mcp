@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "browser": {
+      "command": "D:\\dev\\browserd-target\\release\\browserd.exe",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "BROWSERD_PLAYWRIGHT": "C:\\Users\\zktt\\.claude\\mcp\\playwright-pool-mcp\\node_modules"
+      }
+    }
+  }
+}
