@@ -67,12 +67,20 @@ cargo build --release
 | `BROWSERD_NODE` | `node` | node 可执行文件 |
 | `BROWSERD_OP_TIMEOUT_MS` | `60000` | 单次引擎操作超时 |
 | `BROWSERD_PREWARM` | `1` | 0 = 不在启动时预热浏览器 |
+| `BROWSERD_IDLE_FREEZE_MS` | `300000` | 空闲多久后冻结页面（暂停 JS，内存不释放） |
+| `BROWSERD_IDLE_HIBERNATE_MS` | `1800000` | 空闲多久后休眠租约（导出 storage state 并关闭 context，释放约 70MB） |
+| `BROWSERD_LIFECYCLE_TICK_MS` | `15000` | 空闲检查间隔 |
+| `BROWSERD_CHROME_ARGS` | 空 | 追加 Chrome 启动参数 |
 
-## 工具（12 个，对比旧池 32 个 / 117 个参数）
+## 工具（14 个，对比旧池 32 个 / 117 个参数）
 
-`browser_navigate` `browser_snapshot` `browser_click` `browser_fill` `browser_keyboard` `browser_evaluate` `browser_tabs` `browser_modal` `browser_screenshot` `browser_wait_for` `browser_lease` `browser_status`
+`browser_navigate` `browser_snapshot` `browser_act` `browser_click` `browser_fill` `browser_keyboard` `browser_evaluate` `browser_tabs` `browser_modal` `browser_screenshot` `browser_wait_for` `browser_observe` `browser_lease` `browser_status`
 
 每个工具都接受可选 `lease`；每个返回都带状态摘要（url / title / tab / dialog / console / inflight）。
+
+- `browser_act`：一次调用按顺序执行多个动作，逐步返回耗时与失败定位，省掉 N-1 次往返。
+- `browser_snapshot`：`compact`（默认，视口内可交互节点）、`page`（全部可交互节点）、`full`（整棵树）、`diff`（只回上次以来的变化）。页面没变时返回 `unchanged`，只有 225 字节。
+- `browser_observe`：读取缓存的 console / pageerror / network / downloads，不用再写 evaluate 取日志。
 
 ## 引擎协议（NDJSON）
 
@@ -81,7 +89,7 @@ cargo build --release
 <- {"id":1,"ok":true,"data":{"page":{...},"snapshot":{"yaml":"...","refs":8},"ms":2443}}
 ```
 
-op：`hello` `lease.open` `lease.close` `lease.list` `status` `navigate` `snapshot` `click` `fill` `keyboard` `evaluate` `tabs` `modal` `screenshot` `wait`。
+op：`hello` `lease.open|close|list|freeze|hibernate|wake|reset` `status` `navigate` `snapshot` `act` `click` `fill` `keyboard` `evaluate` `tabs` `modal` `screenshot` `wait` `scroll` `observe`。
 
 ## 路线
 
