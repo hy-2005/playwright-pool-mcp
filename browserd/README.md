@@ -22,6 +22,7 @@ MCP client --stdio(JSON-RPC)--> browserd shim (Rust) --tcp(127.0.0.1, token)--> 
 
 - 第一次启动会自动拉起常驻 daemon（端口和 token 写在 `%LOCALAPPDATA%\browserd\daemon.json`），之后每个 MCP 会话只是一个几 MB 的 shim，共享同一个 node 引擎和同一个 Chrome。
 - daemon 以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 启动，并用 `daemon.lock` 做单实例互斥（并发拉起只有一个活下来），shim 退出/重启不影响它。
+- Windows 上不弹 console 窗口：node 引擎用 `CREATE_NO_WINDOW` 启动；stdio shim 被客户端用管道拉起时 `ShowWindow(SW_HIDE)` 隐藏继承的控制台（在终端里手动 `browserd mcp` 时 stdin 是字符设备，不隐藏，CLI 照常用）。
 - 客户端断开时 daemon 关闭该客户端的租约；长时间无客户端（默认 15 分钟）自动退出并回收浏览器。
 - 空闲分级回收：5 分钟冻结 → 30 分钟休眠租约（释放 context）→ 10 分钟没有活跃租约就关闭 Chrome → 5 分钟没有租约和请求就停掉 node 引擎（只剩 daemon，约 3 MB，连接不断开也会停）；下一个请求自动重启引擎和浏览器。
 - 引擎进程崩溃或 daemon 被重启时自动恢复：daemon 检测到引擎退出会重启并重试当前请求，shim 检测到连接断开会重连新 daemon；返回里带 `note:` 提示租约状态已重置。
