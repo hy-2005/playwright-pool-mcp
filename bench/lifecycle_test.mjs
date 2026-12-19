@@ -1,6 +1,8 @@
 import { spawn, execSync } from 'child_process';
 const exe = process.argv[2];
-const env = { ...process.env, BROWSERD_IDLE_FREEZE_MS: '1500', BROWSERD_IDLE_HIBERNATE_MS: '4000', BROWSERD_LIFECYCLE_TICK_MS: '400' };
+// In-process engine mode: the lifecycle env must belong to the process under test and
+// memory() walks the shim's own process tree.
+const env = { ...process.env, BROWSERD_NO_DAEMON: '1', BROWSERD_IDLE_FREEZE_MS: '1500', BROWSERD_IDLE_HIBERNATE_MS: '4000', BROWSERD_LIFECYCLE_TICK_MS: '400' };
 const child = spawn(exe, ['mcp'], { stdio: ['pipe', 'pipe', 'ignore'], env });
 let buffer = '';
 const pending = new Map();
