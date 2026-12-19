@@ -39,7 +39,7 @@ cd browserd
 cargo build --release
 ```
 
-产物：`browserd/target/release/browserd.exe`（约 3 MB，自带引擎脚本，不依赖 npm 包位置以外的文件）。
+产物：`browserd/target/release/browserd.exe`（约 0.8 MB，自带引擎脚本，不依赖 npm 包位置以外的文件）。
 
 ## 命令行
 
