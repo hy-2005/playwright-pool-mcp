@@ -477,7 +477,7 @@ async function pageState(lease) {
       sy: window.scrollY,
       ready: document.readyState,
     })),
-    1000,
+    lease.dialog ? 250 : 1000,
     null
   );
   const title = info && info.title ? info.title : '';
@@ -1320,6 +1320,42 @@ function send(payload) {
   process.stdout.write(JSON.stringify(payload) + '\n');
 }
 
+// Resolve as soon as a JS dialog opens, without waiting for the blocked action to
+// time out. The action promise keeps running in the background and is settled by
+// the following browser_modal call.
+function raceDialog(lease, promise) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      resolve(outcome);
+    };
+    const timer = setInterval(() => {
+      if (lease && lease.dialog) finish({ dialog: true });
+    }, 20);
+    if (timer.unref) timer.unref();
+    promise.then(
+      (value) => finish({ value }),
+      (error) => finish({ error })
+    );
+  });
+}
+
+function dialogError(lease) {
+  if (!lease || !lease.dialog) return null;
+  return {
+    code: 'dialog_open',
+    message:
+      'a javascript ' +
+      lease.dialog.type +
+      ' dialog is open (' +
+      JSON.stringify(lease.dialog.message) +
+      '); call browser_modal first',
+  };
+}
+
 async function handle(message) {
   const id = message.id;
   const op = message.op;
@@ -1330,14 +1366,29 @@ async function handle(message) {
     send({ id, ok: false, error: { code: 'unknown_op', message: 'unknown op: ' + op } });
     return;
   }
+  const lease = leases.get(name);
+  if (lease && lease.dialog && op !== 'modal') {
+    send({ id, ok: false, error: dialogError(lease) });
+    return;
+  }
   pendingOps.set(name, (pendingOps.get(name) || 0) + 1);
   try {
-    const data = await serial(name, () => handler(name, args));
-    send({ id, ok: true, data });
+    // browser_modal must not queue behind the action that opened the dialog.
+    const bypassQueue = op === 'modal' && lease && lease.dialog;
+    const task = bypassQueue ? handler(name, args) : serial(name, () => handler(name, args));
+    const outcome = lease ? await raceDialog(lease, task) : { value: await task };
+    if (outcome.dialog) {
+      const data = await pageState(lease);
+      data.dialogOpened = true;
+      send({ id, ok: true, data });
+      return;
+    }
+    if (outcome.error) throw outcome.error;
+    send({ id, ok: true, data: outcome.value });
   } catch (error) {
     const text = String((error && error.message) || error).slice(0, 2000);
     log('op failed ' + op + ': ' + text);
-    send({ id, ok: false, error: { code: 'engine_error', message: text } });
+    send({ id, ok: false, error: dialogError(leases.get(name)) || { code: 'engine_error', message: text } });
   } finally {
     pendingOps.set(name, Math.max(0, (pendingOps.get(name) || 1) - 1));
     lastBrowserUse = now();
