@@ -6,7 +6,7 @@
         "mcp"
       ],
       "env": {
-        "BROWSERD_PLAYWRIGHT": "C:\\Users\\zktt\\.claude\\mcp\\playwright-pool-mcp\\node_modules"
+        "BROWSERD_PLAYWRIGHT": "C:\\Users\\zktt\\.claude\\mcp\\browserd\\node_modules"
       }
     }
   }

@@ -70,12 +70,14 @@ stats   requests=4 uptime=0h0m
       "command": "C:\\path\\to\\browserd.exe",
       "args": ["mcp"],
       "env": {
-        "BROWSERD_PLAYWRIGHT": "C:\\Users\\<you>\\.claude\\mcp\\playwright-pool-mcp\\node_modules"
+        "BROWSERD_PLAYWRIGHT": "C:\\Users\\<you>\\.claude\\mcp\\browserd\\node_modules"
       }
     }
   }
 }
 ```
+
+`playwright-core` 放在 `~/.claude/mcp/<任意目录>/node_modules/` 下会被自动探测，这时 `BROWSERD_PLAYWRIGHT` 可以不填。
 
 多 agent 隔离（可选，零参数方案）：每个 worker 一个条目，连接级钉死租约：
 

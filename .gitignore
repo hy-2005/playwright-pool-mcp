@@ -3,3 +3,8 @@ node_modules/
 .DS_Store
 Thumbs.db
 .idea/
+
+# 调研/探索笔记不入库
+research/
+notes/
+bench/out/
