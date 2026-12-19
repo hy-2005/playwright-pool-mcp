@@ -554,8 +554,9 @@ pub fn run_daemon() -> Result<(), String> {
                 }
                 std::process::exit(0);
             }
-            if connections.load(Ordering::Relaxed) == 0
-                && idle > engine_idle_limit
+            // Even with shims connected, a browser-less session should not pin the 110MB
+            // node engine: when no lease is known for 5 minutes, stop it (restart on demand).
+            if idle > engine_idle_limit
                 && !idle_engine.is_stopped()
                 && idle_activity.lock().map(|map| map.is_empty()).unwrap_or(false)
             {
@@ -695,6 +696,7 @@ fn handle_connection(
                 }
             }
             let outcome = engine.request(&op, &prefixed, args);
+            let lease_closed = op == "lease.close" && outcome.is_ok();
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Ok(mut record) = stats.lock() {
                 record.record(&op, elapsed_ms);
@@ -732,7 +734,11 @@ fn handle_connection(
                 Err(message) => json!({ "id": id, "ok": false, "error": { "code": "engine_error", "message": message } }),
             };
             if let Ok(mut map) = activity.lock() {
-                map.insert(prefixed, Instant::now());
+                if lease_closed {
+                    map.remove(&prefixed);
+                } else {
+                    map.insert(prefixed, Instant::now());
+                }
             }
             let _ = write_line(&writer, &write_lock, payload);
         });
