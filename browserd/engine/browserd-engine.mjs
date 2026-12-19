@@ -519,6 +519,12 @@ function stripBox(line) {
   return line.replace(BOX_PATTERN, '');
 }
 
+// Upside-only styling hints from Playwright's ai snapshot: they carry no semantic
+// information for an agent and cost ~13% of a compact snapshot's bytes.
+function cleanYaml(text) {
+  return text.replace(/ \[box=[^\]]+\]/g, '').replace(/ \[cursor=pointer\]/g, '');
+}
+
 function compactSnapshot(yaml, maxLines, viewport) {
   const lines = yaml.split('\n');
   const keep = new Array(lines.length).fill(false);
@@ -640,7 +646,12 @@ function diffLines(previous, next, context) {
 
 async function takeSnapshot(lease, options) {
   const opts = options || {};
-  if (opts.skipIfUnchanged && lease.lastSnapshotAt !== undefined) {
+  const requestedMode = opts.mode || 'compact';
+  const sameView =
+    requestedMode === 'diff' ||
+    lease.lastSnapshotMode === undefined ||
+    lease.lastSnapshotMode === requestedMode;
+  if (opts.skipIfUnchanged && lease.lastSnapshotAt !== undefined && sameView) {
     const state = await pageSnapshotState(lease);
     if (
       state.dirty >= 0 &&
@@ -663,8 +674,8 @@ async function takeSnapshot(lease, options) {
   lease.snapshotCostMs = ms;
   const refs = (yaml.match(/\[ref=/g) || []).length;
   const previous = lease.lastSnapshotYaml;
-  const previousPlain = previous === undefined ? undefined : previous.replace(/ \[box=[^\]]+\]/g, '');
-  const yamlPlain = yaml.replace(/ \[box=[^\]]+\]/g, '');
+  const previousPlain = previous === undefined ? undefined : cleanYaml(previous);
+  const yamlPlain = cleanYaml(yaml);
   lease.lastSnapshotYaml = yaml;
   const state = await pageSnapshotState(lease);
   lease.lastDirty = state.dirty;
@@ -673,17 +684,20 @@ async function takeSnapshot(lease, options) {
   lease.lastSnapshotAt = now();
   const mode = opts.mode === 'full' ? 'full' : opts.mode === 'diff' ? 'diff' : opts.mode === 'page' ? 'page' : 'compact';
   if (mode === 'full') {
+    lease.lastSnapshotMode = mode;
     return { yaml: yamlPlain, bytes: yamlPlain.length, lines: yamlPlain.split('\n').length, refs, ms, mode };
   }
   const viewport = mode === 'compact' ? lease.page.viewportSize() || DEFAULT_VIEWPORT : null;
   const unchanged = previousPlain === yamlPlain;
   if (mode === 'diff') {
     if (unchanged) {
+      lease.lastSnapshotMode = 'diff';
       return { yaml: '', bytes: 0, lines: 0, refs, ms, mode, unchanged: true };
     }
     const diff = diffLines(previousPlain, yamlPlain, 2);
     if (diff === null) {
-      const compacted = compactSnapshot(yaml, opts.maxLines, viewport);
+      const compacted = compactSnapshot(yamlPlain, opts.maxLines, viewport);
+      lease.lastSnapshotMode = 'compact';
       return {
         yaml: compacted.text,
         bytes: compacted.text.length,
@@ -694,12 +708,17 @@ async function takeSnapshot(lease, options) {
         mode: 'compact',
       };
     }
+    lease.lastSnapshotMode = 'diff';
     return { yaml: diff, bytes: diff.length, lines: diff.split('\n').length, refs, ms, mode, changed: true };
   }
-  if (unchanged && opts.allowUnchanged) {
+  // "unchanged" only makes sense against the same view: a page-mode request
+  // after a compact snapshot must still return the full interactive list.
+  if (unchanged && opts.allowUnchanged && lease.lastSnapshotMode === mode) {
     return { yaml: '', bytes: 0, lines: 0, refs, ms, mode, unchanged: true };
   }
-  const compacted = compactSnapshot(yaml, opts.maxLines, viewport);
+  const pageLimit = mode === 'page' ? 600 : opts.maxLines;
+  const compacted = compactSnapshot(yamlPlain, pageLimit, viewport);
+  lease.lastSnapshotMode = mode;
   return {
     yaml: compacted.text,
     bytes: compacted.text.length,
@@ -713,9 +732,10 @@ async function takeSnapshot(lease, options) {
 
 async function querySnapshot(lease, query, maxLines) {
   const started = now();
-  const yaml = await lease.page.ariaSnapshot({ mode: 'ai', timeout: 8000 });
+  const raw = await lease.page.ariaSnapshot({ mode: 'ai', timeout: 8000 });
   const ms = now() - started;
   lease.snapshotCostMs = ms;
+  const yaml = cleanYaml(raw);
   const lines = yaml.split('\n');
   const label = String(query);
   const literal = label.match(/^\/(.*)\/([a-z]*)$/);
