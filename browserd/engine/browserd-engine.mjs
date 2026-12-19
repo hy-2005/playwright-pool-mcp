@@ -1192,7 +1192,15 @@ const ACT_HANDLERS = {
   hover: (name, action) => ops.click(name, { ...action, action: 'hover', snapshot: 'none' }),
   dblclick: (name, action) => ops.click(name, { ...action, action: 'dblclick', snapshot: 'none' }),
   right: (name, action) => ops.click(name, { ...action, action: 'right', snapshot: 'none' }),
-  fill: (name, action) => ops.fill(name, { ...action, snapshot: 'none' }),
+  fill: (name, action) => {
+    if (Array.isArray(action.fields) && action.fields.length > 0) {
+      return ops.fill(name, { ...action, snapshot: 'none' });
+    }
+    return ops.fill(name, {
+      fields: [{ target: action.target, value: action.value, type: action.field_type }],
+      snapshot: 'none',
+    });
+  },
   type: (name, action) =>
     ops.fill(name, { fields: [{ target: action.target, value: action.text, type: action.field_type }], snapshot: 'none' }),
   select: (name, action) =>
