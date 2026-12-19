@@ -13,11 +13,43 @@ mod tools;
 
 use std::path::PathBuf;
 
+/// When a client spawns the stdio shim, Windows may allocate a console window for it.
+/// Hide that window — but leave the console alone when a human runs `browserd mcp` in a terminal.
+#[cfg(windows)]
+fn hide_own_console_if_piped() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GetStdHandle(handle: u32) -> *mut c_void;
+        fn GetFileType(handle: *mut c_void) -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, command: i32) -> i32;
+    }
+    unsafe {
+        let stdin_handle = GetStdHandle(0xFFFF_FFF6); // STD_INPUT_HANDLE
+        if GetFileType(stdin_handle) == 2 {
+            // FILE_TYPE_CHAR: stdin is a terminal, do not hide it.
+            return;
+        }
+        let window = GetConsoleWindow();
+        if !window.is_null() {
+            ShowWindow(window, 0); // SW_HIDE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_own_console_if_piped() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("mcp");
     match cmd {
         "mcp" | "--stdio" => {
+            hide_own_console_if_piped();
             if let Err(e) = mcp::run() {
                 eprintln!("[browserd] fatal: {}", e);
                 std::process::exit(1);

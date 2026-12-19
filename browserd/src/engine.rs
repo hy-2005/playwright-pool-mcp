@@ -91,6 +91,14 @@ impl Engine {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // The daemon has no console. A console-subsystem child would otherwise get a
+            // brand new visible console window (Windows Terminal on Win11); CREATE_NO_WINDOW
+            // keeps the node engine silent.
+            command.creation_flags(0x0800_0000);
+        }
         let paths = candidate_playwright_dirs();
         if !paths.is_empty() {
             command.env("BROWSERD_PLAYWRIGHT_PATHS", paths.join(if cfg!(windows) { ";" } else { ":" }));
