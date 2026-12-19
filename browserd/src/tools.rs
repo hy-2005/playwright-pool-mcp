@@ -25,7 +25,7 @@ fn num_prop(desc: &str) -> Value {
 }
 
 fn lease_prop() -> Value {
-    text_prop("Lease name (isolated browser context). Default: main. Use the same lease for one task, different leases for different agents.")
+    text_prop("Lease name (isolated context). Default: main.")
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: Value) -> Value {
@@ -722,6 +722,9 @@ fn digest(tool: &str, lease: &str, data: &Value) -> String {
             shot.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
             shot.get("ms").and_then(|v| v.as_u64()).unwrap_or(0)
         ));
+    }
+    if let Some(evicted) = data.get("evicted").and_then(|v| v.as_str()) {
+        out.push_str(&format!("evicted least-recently-used lease {} (lease limit reached)\n", evicted));
     }
     if let Some(notice) = data.get("notice").and_then(|v| v.as_str()) {
         out.push_str(&format!("note: {}\n", notice));

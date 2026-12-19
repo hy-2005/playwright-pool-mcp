@@ -66,6 +66,7 @@ let browser = null;
 let browserInfo = null;
 let launching = null;
 let shuttingDown = false;
+let lastBrowserUse = Date.now();
 
 function now() {
   return Date.now();
@@ -114,8 +115,11 @@ async function launchBrowser() {
   };
   browser.on('disconnected', () => {
     log('browser disconnected');
-    for (const lease of leases.values()) lease.alive = false;
-    leases.clear();
+    for (const [name, lease] of [...leases]) {
+      if (lease.hibernated) continue; // hibernated leases keep their saved state and can wake later
+      lease.alive = false;
+      leases.delete(name);
+    }
     browser = null;
     browserInfo = null;
   });
@@ -267,6 +271,23 @@ async function ensureLease(name, options) {
 const FREEZE_AFTER_MS = Number(process.env.BROWSERD_IDLE_FREEZE_MS || 300000);
 const HIBERNATE_AFTER_MS = Number(process.env.BROWSERD_IDLE_HIBERNATE_MS || 1800000);
 const LIFECYCLE_TICK_MS = Number(process.env.BROWSERD_LIFECYCLE_TICK_MS || 15000);
+const BROWSER_IDLE_MS = Number(process.env.BROWSERD_BROWSER_IDLE_MS || 600000);
+
+async function closeIdleBrowser() {
+  if (!browser || launching) return false;
+  const live = [...leases.values()].some((lease) => lease.alive && !lease.hibernated);
+  if (live || now() - lastBrowserUse < BROWSER_IDLE_MS) return false;
+  log('browser idle, closing to release memory');
+  const current = browser;
+  browser = null;
+  browserInfo = null;
+  try {
+    await current.close();
+  } catch (error) {
+    log('idle browser close failed: ' + String((error && error.message) || error));
+  }
+  return true;
+}
 
 async function freezeLease(lease) {
   if (lease.frozen || lease.hibernated || !lease.page) return false;
@@ -355,6 +376,9 @@ setInterval(() => {
     } else if (idle >= FREEZE_AFTER_MS && !lease.frozen) {
       freezeLease(lease).catch(() => {});
     }
+  }
+  if (browser && !launching) {
+    closeIdleBrowser().catch(() => {});
   }
 }, LIFECYCLE_TICK_MS).unref();
 
@@ -1296,6 +1320,7 @@ async function handle(message) {
     send({ id, ok: false, error: { code: 'engine_error', message: text } });
   } finally {
     pendingOps.set(name, Math.max(0, (pendingOps.get(name) || 1) - 1));
+    lastBrowserUse = now();
     const current = leases.get(name);
     if (current) current.lastActivity = now();
   }

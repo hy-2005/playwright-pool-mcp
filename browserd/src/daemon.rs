@@ -171,6 +171,308 @@ impl Client {
     }
 }
 
+pub fn lock_path() -> Result<PathBuf, String> {
+    Ok(crate::engine::state_dir()?.join("daemon.lock"))
+}
+
+/// Take the single-instance lock. Returns false when another live daemon already serves.
+fn acquire_daemon_lock() -> Result<bool, String> {
+    let path = lock_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    for _ in 0..40 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(info) = read_port_file() {
+                    if Client::connect(info).is_ok() {
+                        return Ok(false);
+                    }
+                }
+                let young = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.elapsed().ok())
+                    .map(|elapsed| elapsed.as_secs() < 10)
+                    .unwrap_or(false);
+                if !young {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(error) => return Err(format!("daemon lock failed: {}", error)),
+        }
+    }
+    Ok(false)
+}
+
+fn is_engine_dead(message: &str) -> bool {
+    message.contains("engine process exited")
+        || message.contains("engine reader stopped")
+        || message.contains("engine write failed")
+        || message.contains("engine stdin poisoned")
+}
+
+/// Restartable engine handle: a dead engine process is replaced on the next request.
+struct EngineHolder {
+    current: Mutex<Arc<Engine>>,
+    restarts: AtomicU64,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl EngineHolder {
+    fn start() -> Result<EngineHolder, String> {
+        Ok(EngineHolder {
+            current: Mutex::new(Arc::new(Engine::start()?)),
+            restarts: AtomicU64::new(0),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Stop the node engine (and its Chrome) after a long idle period; the daemon stays
+    /// resident and the engine is restarted transparently on the next request.
+    fn stop_for_idle(&self) {
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Ok(guard) = self.current.lock() {
+            let _ = guard.request("shutdown", "", json!({}));
+        }
+        eprintln!("[daemon] engine stopped after idle; daemon stays resident");
+    }
+
+    fn info(&self) -> Value {
+        self.current
+            .lock()
+            .map(|guard| guard.info().clone())
+            .unwrap_or(Value::Null)
+    }
+
+    fn restarts(&self) -> u64 {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
+    fn request(&self, op: &str, lease: &str, args: Value) -> DaemonResult {
+        if self.stopped.swap(false, Ordering::Relaxed) {
+            let fresh = Arc::new(Engine::start()?);
+            if let Ok(mut guard) = self.current.lock() {
+                *guard = fresh.clone();
+            }
+            self.restarts.fetch_add(1, Ordering::Relaxed);
+            return fresh.request(op, lease, args);
+        }
+        let engine = match self.current.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return Err("engine holder poisoned".to_string()),
+        };
+        match engine.request(op, lease, args.clone()) {
+            Err(message) if is_engine_dead(&message) => {
+                eprintln!("[daemon] engine died ({}), restarting", message);
+                let fresh = Arc::new(Engine::start()?);
+                if let Ok(mut guard) = self.current.lock() {
+                    *guard = fresh.clone();
+                }
+                self.restarts.fetch_add(1, Ordering::Relaxed);
+                fresh.request(op, lease, args)
+            }
+            other => other,
+        }
+    }
+}
+
+struct OpStat {
+    count: u64,
+    total_ms: f64,
+    max_ms: f64,
+    samples: Vec<u64>,
+}
+
+struct Stats {
+    started: Instant,
+    requests: u64,
+    ops: HashMap<String, OpStat>,
+}
+
+fn percentile(sorted: &[u64], fraction: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let index = ((sorted.len() as f64 - 1.0) * fraction).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+impl Stats {
+    fn new() -> Stats {
+        Stats {
+            started: Instant::now(),
+            requests: 0,
+            ops: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, op: &str, elapsed_ms: u64) {
+        self.requests += 1;
+        let stat = self.ops.entry(op.to_string()).or_insert(OpStat {
+            count: 0,
+            total_ms: 0.0,
+            max_ms: 0.0,
+            samples: Vec::new(),
+        });
+        stat.count += 1;
+        stat.total_ms += elapsed_ms as f64;
+        if elapsed_ms as f64 > stat.max_ms {
+            stat.max_ms = elapsed_ms as f64;
+        }
+        if stat.samples.len() >= 256 {
+            stat.samples.remove(0);
+        }
+        stat.samples.push(elapsed_ms);
+    }
+
+    fn snapshot(&self) -> Value {
+        let mut ops = serde_json::Map::new();
+        let mut names: Vec<&String> = self.ops.keys().collect();
+        names.sort();
+        for name in names {
+            let stat = &self.ops[name];
+            let mut samples = stat.samples.clone();
+            samples.sort_unstable();
+            ops.insert(
+                name.clone(),
+                json!({
+                    "count": stat.count,
+                    "avgMs": (stat.total_ms / stat.count as f64).round() as u64,
+                    "p50Ms": percentile(&samples, 0.50),
+                    "p95Ms": percentile(&samples, 0.95),
+                    "maxMs": stat.max_ms.round() as u64
+                }),
+            );
+        }
+        json!({
+            "uptimeMs": self.started.elapsed().as_millis() as u64,
+            "requests": self.requests,
+            "ops": ops
+        })
+    }
+}
+
+fn max_leases() -> usize {
+    std::env::var("BROWSERD_MAX_LEASES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn short_lease(prefixed: &str) -> String {
+    match prefixed.split_once('#') {
+        Some((client, lease)) => format!("{}#{}", &client[..client.len().min(8)], lease),
+        None => prefixed.to_string(),
+    }
+}
+
+/// When BROWSERD_MAX_LEASES is set and all slots are taken, hibernate the least recently
+/// used lease (only if it has been idle for a couple of seconds) to make room.
+fn enforce_lease_cap(
+    engine: &EngineHolder,
+    activity: &Mutex<HashMap<String, Instant>>,
+    current: &str,
+) -> Result<Option<String>, String> {
+    let max = max_leases();
+    if max == 0 {
+        return Ok(None);
+    }
+    let listing = engine.request("lease.list", "", json!({}))?;
+    let leases = listing.get("leases").and_then(|value| value.as_array()).cloned().unwrap_or_default();
+    let active: Vec<Value> = leases
+        .into_iter()
+        .filter(|item| item.get("state").and_then(|value| value.as_str()).unwrap_or("active") != "hibernated")
+        .collect();
+    if active.len() < max {
+        return Ok(None);
+    }
+    let map = activity.lock().map_err(|_| "activity poisoned".to_string())?;
+    let mut candidate: Option<(String, Instant)> = None;
+    for item in &active {
+        let Some(name) = item.get("name").and_then(|value| value.as_str()) else { continue };
+        if name == current {
+            continue;
+        }
+        let last = map
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Instant::now() - Duration::from_secs(3600));
+        if candidate.as_ref().map(|(_, time)| last < *time).unwrap_or(true) {
+            candidate = Some((name.to_string(), last));
+        }
+    }
+    drop(map);
+    if let Some((name, last)) = candidate {
+        if last.elapsed() < Duration::from_secs(2) {
+            return Err(format!(
+                "lease limit reached ({} active, max {}); all leases are busy. Close one with browser_lease close, or raise BROWSERD_MAX_LEASES.",
+                active.len(),
+                max
+            ));
+        }
+        let _ = engine.request("lease.hibernate", &name, json!({}));
+        return Ok(Some(name));
+    }
+    Err(format!(
+        "lease limit reached ({} active, max {}). Close one with browser_lease close, or raise BROWSERD_MAX_LEASES.",
+        active.len(),
+        max
+    ))
+}
+
+/// Spawn the daemon detached from the calling console / process group so it outlives
+/// the shim that happened to start it.
+fn spawn_daemon(exe: &std::path::Path) -> Result<(), String> {
+    let build = |flags: u32| -> std::io::Result<std::process::Child> {
+        let mut command = std::process::Command::new(exe);
+        command.arg("--daemon");
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flags;
+        }
+        command.spawn()
+    };
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        match build(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) {
+            Ok(_) => Ok(()),
+            Err(_) => build(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .map(|_| ())
+                .map_err(|error| format!("spawn daemon failed: {}", error)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        build(0).map(|_| ()).map_err(|error| format!("spawn daemon failed: {}", error))
+    }
+}
+
 pub fn ensure_daemon() -> Result<Client, String> {
     if let Some(info) = read_port_file() {
         if let Ok(client) = Client::connect(info) {
@@ -178,13 +480,7 @@ pub fn ensure_daemon() -> Result<Client, String> {
         }
     }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(exe);
-    command.arg("--daemon");
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command.spawn().map_err(|error| format!("spawn daemon failed: {}", error))?;
+    spawn_daemon(&exe)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last_error = String::from("daemon did not start");
     while Instant::now() < deadline {
@@ -205,7 +501,11 @@ struct ConnState {
 }
 
 pub fn run_daemon() -> Result<(), String> {
-    let engine = Arc::new(Engine::start()?);
+    if !acquire_daemon_lock()? {
+        eprintln!("[daemon] another daemon is already running");
+        return Ok(());
+    }
+    let engine = Arc::new(EngineHolder::start()?);
     eprintln!("[daemon] engine ready: {}", engine.info());
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| format!("bind failed: {}", error))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
@@ -215,17 +515,22 @@ pub fn run_daemon() -> Result<(), String> {
         std::fs::create_dir_all(parent).ok();
     }
     let info = json!({ "pid": std::process::id(), "port": port, "token": token, "startedAt": now_ms() });
-    std::fs::write(&path, serde_json::to_string(&info).map_err(|error| error.to_string())?)
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, serde_json::to_string(&info).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp_path, &path).map_err(|error| error.to_string())?;
     eprintln!("[daemon] listening on 127.0.0.1:{} (token stored at {})", port, path.display());
 
     let connections = Arc::new(AtomicUsize::new(0));
     let last_client = Arc::new(Mutex::new(Instant::now()));
+    let stats = Arc::new(Mutex::new(Stats::new()));
+    let activity: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     {
         let connections = connections.clone();
         let last_client = last_client.clone();
         let path = path.clone();
         let idle_engine = engine.clone();
+        let idle_activity = activity.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(10));
             let idle_limit = std::env::var("BROWSERD_DAEMON_IDLE_MS")
@@ -233,13 +538,28 @@ pub fn run_daemon() -> Result<(), String> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_millis)
                 .unwrap_or_else(|| Duration::from_secs(900));
+            let engine_idle_limit = std::env::var("BROWSERD_ENGINE_IDLE_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_secs(300));
             let idle = last_client.lock().map(|instant| instant.elapsed()).unwrap_or_default();
             if connections.load(Ordering::Relaxed) == 0 && idle > idle_limit {
                 eprintln!("[daemon] no clients for {:?}, exiting", idle);
                 let _ = idle_engine.request("shutdown", "", json!({}));
                 std::thread::sleep(Duration::from_millis(400));
                 let _ = std::fs::remove_file(&path);
+                if let Ok(lock) = lock_path() {
+                    let _ = std::fs::remove_file(lock);
+                }
                 std::process::exit(0);
+            }
+            if connections.load(Ordering::Relaxed) == 0
+                && idle > engine_idle_limit
+                && !idle_engine.is_stopped()
+                && idle_activity.lock().map(|map| map.is_empty()).unwrap_or(false)
+            {
+                idle_engine.stop_for_idle();
             }
         });
     }
@@ -250,8 +570,10 @@ pub fn run_daemon() -> Result<(), String> {
         let connections = connections.clone();
         let last_client = last_client.clone();
         let token = token.clone();
+        let stats = stats.clone();
+        let activity = activity.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, engine, connections, last_client, token);
+            let _ = handle_connection(stream, engine, connections, last_client, token, stats, activity);
         });
     }
     Ok(())
@@ -278,10 +600,12 @@ fn strip_client_prefix(data: &mut Value, prefix: &str) {
 
 fn handle_connection(
     stream: TcpStream,
-    engine: Arc<Engine>,
+    engine: Arc<EngineHolder>,
     connections: Arc<AtomicUsize>,
     last_client: Arc<Mutex<Instant>>,
     token: String,
+    stats: Arc<Mutex<Stats>>,
+    activity: Arc<Mutex<HashMap<String, Instant>>>,
 ) -> Result<(), String> {
     stream.set_nodelay(true).ok();
     let writer = stream.try_clone().map_err(|error| error.to_string())?;
@@ -331,6 +655,9 @@ fn handle_connection(
             let _ = engine.request("shutdown", "", json!({}));
             std::thread::sleep(Duration::from_millis(400));
             let _ = std::fs::remove_file(port_file()?);
+            if let Ok(lock) = lock_path() {
+                let _ = std::fs::remove_file(lock);
+            }
             std::process::exit(0);
         }
         if op.starts_with("lease.") {
@@ -344,25 +671,80 @@ fn handle_connection(
         let state = state.clone();
         let writer = writer.try_clone().map_err(|error| error.to_string())?;
         let write_lock = write_lock.clone();
+        let stats = stats.clone();
+        let activity = activity.clone();
         std::thread::spawn(move || {
             let prefixed = format!("{}#{}", state.id, lease);
-            let payload = match engine.request(&op, &prefixed, args) {
+            let started = Instant::now();
+            let restarts_before = engine.restarts();
+            let mut evicted: Option<String> = None;
+            if !admin && !lease.is_empty() {
+                let known = activity.lock().map(|map| map.contains_key(&prefixed)).unwrap_or(false);
+                if !known {
+                    match enforce_lease_cap(&engine, &activity, &prefixed) {
+                        Ok(candidate) => evicted = candidate,
+                        Err(message) => {
+                            let payload = json!({ "id": id, "ok": false, "error": { "code": "lease_limit", "message": message } });
+                            let _ = write_line(&writer, &write_lock, payload);
+                            return;
+                        }
+                    }
+                }
+                if let Ok(mut map) = activity.lock() {
+                    map.insert(prefixed.clone(), Instant::now());
+                }
+            }
+            let outcome = engine.request(&op, &prefixed, args);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Ok(mut record) = stats.lock() {
+                record.record(&op, elapsed_ms);
+            }
+            let payload = match outcome {
                 Ok(mut data) => {
                     let prefix = format!("{}#", state.id);
                     if !admin {
                         strip_client_prefix(&mut data, &prefix);
                     }
+                    if let Some(name) = evicted {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("evicted".to_string(), json!(short_lease(&name)));
+                        }
+                    }
+                    if engine.restarts() != restarts_before {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert(
+                                "notice".to_string(),
+                                json!("engine restarted after a crash; lease state was reset"),
+                            );
+                        }
+                    }
+                    if op == "status" && admin {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert(
+                                "stats".to_string(),
+                                stats.lock().map(|record| record.snapshot()).unwrap_or(Value::Null),
+                            );
+                            obj.insert("maxLeases".to_string(), json!(max_leases()));
+                        }
+                    }
                     json!({ "id": id, "ok": true, "data": data })
                 }
                 Err(message) => json!({ "id": id, "ok": false, "error": { "code": "engine_error", "message": message } }),
             };
+            if let Ok(mut map) = activity.lock() {
+                map.insert(prefixed, Instant::now());
+            }
             let _ = write_line(&writer, &write_lock, payload);
         });
     }
     connections.fetch_sub(1, Ordering::Relaxed);
+    let prefix = format!("{}#", state.id);
     let leases = state.leases.lock().map(|list| list.clone()).unwrap_or_default();
     for lease in leases {
-        let _ = engine.request("lease.close", &format!("{}#{}", state.id, lease), json!({}));
+        let _ = engine.request("lease.close", &format!("{}{}", prefix, lease), json!({}));
+    }
+    if let Ok(mut map) = activity.lock() {
+        map.retain(|key, _| !key.starts_with(&prefix));
     }
     Ok(())
 }
@@ -380,13 +762,21 @@ fn write_line(writer: &TcpStream, lock: &Arc<Mutex<()>>, payload: Value) -> Resu
     Ok(())
 }
 
-pub fn print_status() -> Result<(), String> {
+pub fn print_status(as_json: bool) -> Result<(), String> {
     let Some(info) = read_port_file() else {
-        println!("browserd daemon: not running");
+        if as_json {
+            println!("{{\"running\":false}}");
+        } else {
+            println!("browserd daemon: not running");
+        }
         return Ok(());
     };
     let client = Client::connect(info)?;
     let status = client.request_admin("status", json!({}))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string()));
+        return Ok(());
+    }
     let mut text = String::new();
     text.push_str(&format!(
         "daemon  pid {}  engine {}\n",
@@ -425,6 +815,40 @@ pub fn print_status() -> Result<(), String> {
                 lease.get("network").and_then(|value| value.as_u64()).unwrap_or(0),
                 lease.get("url").and_then(|value| value.as_str()).unwrap_or("")
             ));
+        }
+    }
+    if let Some(max) = status.get("maxLeases").and_then(|value| value.as_u64()) {
+        if max > 0 {
+            text.push_str(&format!("limit   maxLeases={}\n", max));
+        }
+    }
+    if let Some(stats) = status.get("stats") {
+        let uptime_s = stats.get("uptimeMs").and_then(|value| value.as_u64()).unwrap_or(0) / 1000;
+        text.push_str(&format!(
+            "stats   requests={} uptime={}h{}m\n",
+            stats.get("requests").and_then(|value| value.as_u64()).unwrap_or(0),
+            uptime_s / 3600,
+            (uptime_s % 3600) / 60
+        ));
+        if let Some(ops) = stats.get("ops").and_then(|value| value.as_object()) {
+            let mut rows: Vec<(String, u64, u64, u64, u64, u64)> = Vec::new();
+            for (name, value) in ops {
+                rows.push((
+                    name.clone(),
+                    value.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
+                    value.get("p50Ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                    value.get("p95Ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                    value.get("maxMs").and_then(|v| v.as_u64()).unwrap_or(0),
+                    value.get("avgMs").and_then(|v| v.as_u64()).unwrap_or(0),
+                ));
+            }
+            rows.sort_by(|a, b| b.1.cmp(&a.1));
+            for (name, count, p50, p95, max, avg) in rows {
+                text.push_str(&format!(
+                    "  {:<12} n={:<5} p50={:<6} p95={:<6} max={:<6} avg={} ms\n",
+                    name, count, p50, p95, max, avg
+                ));
+            }
         }
     }
     print!("{}", text);

@@ -31,7 +31,8 @@ fn main() {
             }
         }
         "status" => {
-            if let Err(error) = daemon::print_status() {
+            let as_json = args.iter().any(|value| value == "--json");
+            if let Err(error) = daemon::print_status(as_json) {
                 eprintln!("status failed: {}", error);
                 std::process::exit(1);
             }
