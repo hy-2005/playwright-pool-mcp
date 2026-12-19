@@ -141,7 +141,6 @@ op：`hello` `lease.open|close|list|freeze|hibernate|wake|reset` `status` `navig
 | `browser_idle_test.mjs` / `engine_idle_test.mjs` / `engine_idle_connected_test.mjs` | Chrome 空闲关闭、引擎空闲停/重启（含保持连接的会话） |
 | `snapshot_audit.mjs` / `snapshot_patterns.mjs` / `snapshot_mode_test.mjs` | 快照字节构成、噪声统计、mode/unchanged 行为 |
 | `schema_size.mjs` | tools/list 字节数（当前 10059） |
-| `mcp_ab.mjs` / `daemon_mem.mjs` / `verify_v3.mjs` | 旧池 A/B、内存对比、功能校验 |
 
 ## 路线
 
