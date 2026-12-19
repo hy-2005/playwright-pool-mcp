@@ -40,24 +40,24 @@ pub fn definitions() -> Value {
     json!([
         tool(
             "browser_navigate",
-            "Navigate the active tab and return a compact accessibility snapshot of the new page with [ref=eN] handles. action=goto|back|forward|reload. Set snapshot='none' to skip the snapshot, 'full' for the whole tree.",
+            "Go to url (action=goto, default) or back|forward|reload. Waits for load, then returns a compact [ref=eN] snapshot unless snapshot='none'.",
             json!({
-                "url": text_prop("Absolute or schemeless URL (https:// is assumed). Required for action=goto."),
+                "url": text_prop("URL (https:// assumed for bare hosts); required for goto"),
                 "action": text_prop("goto (default) | back | forward | reload"),
-                "wait": text_prop("auto (default) waits for the load event with a short cap; none returns after domcontentloaded"),
-                "timeout_ms": num_prop("Navigation timeout in milliseconds (default 45000)"),
+                "wait": text_prop("auto (default) | load | none"),
+                "timeout_ms": num_prop("default 45000"),
                 "snapshot": text_prop("compact (default) | full | none"),
-                "max_lines": num_prop("Cap snapshot lines (default 120 for compact)"),
+                "max_lines": num_prop("Cap snapshot lines (default 120)"),
                 "lease": lease_prop()
             }),
             json!(["url"])
         ),
         tool(
             "browser_snapshot",
-            "Read the page accessibility snapshot. mode=compact (default) keeps only interactive nodes with refs; mode=full returns the entire tree. query does a case-insensitive text or /regex/ search and returns matching nodes with context, which is much cheaper than a full snapshot.",
+            "Accessibility snapshot: compact (default: interactive nodes in viewport, with refs), page (all interactive nodes), full (whole tree), diff (only changes since last snapshot). query = substring or /regex/ search.",
             json!({
-                "mode": text_prop("compact (default: interactive nodes in the viewport) | page (all interactive nodes) | full (whole tree) | diff (only what changed since the previous snapshot)"),
-                "query": text_prop("Text or /regex/ to search inside the snapshot"),
+                "mode": text_prop("compact (default) | page | full | diff"),
+                "query": text_prop("Text or /regex/ to filter nodes"),
                 "max_lines": num_prop("Cap output lines"),
                 "lease": lease_prop()
             }),
@@ -65,31 +65,31 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_act",
-            "Run several browser actions in ONE call and get one state digest back. This is much cheaper than one tool call per action. Each action is one of: {type:'click'|'hover'|'dblclick'|'right', target}, {type:'fill', target, value, field_type?} or {type:'fill', fields:[...]}, {type:'type', target, text}, {type:'press', key}, {type:'select', target, value}, {type:'check'|'uncheck', target}, {type:'scroll', direction?, pages?, target?}, {type:'wait', text?|text_gone?|target?|ms?|network_idle?}, {type:'navigate', url, action?}, {type:'evaluate', expression, target?}, {type:'modal', action:'accept'|'dismiss', prompt_text?}. Stops at the first failure unless stop_on_error=false.",
+            "Run several actions in ONE call (far cheaper than many calls); stops at the first failure unless stop_on_error=false. Action shapes are in the items schema. Returns per-step results and one digest.",
             json!({
                 "actions": json!({
                     "type": "array",
-                    "description": "Actions to run in order",
+                    "description": "Actions, run in order",
                     "items": json!({
                         "type": "object",
                         "properties": {
                             "type": text_prop("click|hover|dblclick|right|fill|type|press|select|check|uncheck|scroll|wait|navigate|evaluate|modal"),
-                            "target": text_prop("Element ref (e12) or selector"),
+                            "target": text_prop("ref (e12) or selector"),
                             "value": { "description": "Value for fill/select/check" },
                             "text": text_prop("Text for type/wait"),
                             "key": text_prop("Key for press"),
                             "url": text_prop("URL for navigate"),
                             "expression": text_prop("JS for evaluate"),
                             "fields": json!({ "type": "array", "items": json!({ "type": "object" }) }),
-                            "direction": text_prop("Scroll direction: down (default) | up | top | bottom"),
-                            "pages": num_prop("Scroll amount in wheel steps (default 1)"),
-                            "ms": num_prop("Delay for wait"),
+                            "direction": text_prop("down (default) | up | top | bottom"),
+                            "pages": num_prop("Wheel steps (default 1)"),
+                            "ms": num_prop("Wait delay"),
                             "network_idle": bool_prop("Wait for network idle"),
                             "button": text_prop("Mouse button"),
                             "click_count": num_prop("Click count"),
                             "modifiers": json!({ "type": "array", "items": { "type": "string" } }),
-                            "stop_on_error": bool_prop("Stop at first failure (default true)"),
-                            "prompt_text": text_prop("Text for prompt() dialogs"),
+                            "stop_on_error": bool_prop("default true"),
+                            "prompt_text": text_prop("prompt() text"),
                             "text_gone": text_prop("Wait until text disappears"),
                             "field_type": text_prop("textbox (default) | checkbox | radio | combobox")
                         },
@@ -97,30 +97,30 @@ pub fn definitions() -> Value {
                     })
                 }),
                 "snapshot": text_prop("auto (default: diff when cheap) | none | diff | compact | full"),
-                "stop_on_error": bool_prop("Stop at first failure (default true)"),
+                "stop_on_error": bool_prop("default true"),
                 "lease": lease_prop()
             }),
             json!(["actions"])
         ),
         tool(
             "browser_click",
-            "Click, double-click, right-click or hover an element. target is a [ref=eN] from the last snapshot or a Playwright selector (CSS, text=..., role=...). Waits for actionability automatically. Returns a digest; a compact snapshot is attached when the page is cheap to snapshot.",
+            "Click, dblclick, right-click or hover an element (target = ref e12 or Playwright selector). Waits for actionability; auto snapshot when cheap.",
             json!({
-                "target": text_prop("Element ref (e12) or selector"),
+                "target": text_prop("ref (e12) or selector"),
                 "action": text_prop("click (default) | dblclick | right | hover"),
                 "button": text_prop("left (default) | right | middle"),
-                "click_count": num_prop("Number of clicks (default 1)"),
+                "click_count": num_prop("default 1"),
                 "modifiers": json!({ "type": "array", "items": { "type": "string" }, "description": "Alt|Control|Meta|Shift" }),
                 "snapshot": text_prop("auto (default) | compact | full | none"),
                 "max_lines": num_prop("Cap snapshot lines"),
-                "timeout_ms": num_prop("Action timeout in milliseconds (default 8000)"),
+                "timeout_ms": num_prop("default 8000"),
                 "lease": lease_prop()
             }),
             json!(["target"])
         ),
         tool(
             "browser_fill",
-            "Fill fields in order. fields is an array of {target, value, type} where type is textbox (default), checkbox, radio or combobox. submit=true presses Enter afterwards.",
+            "Fill fields in order: textbox (default), checkbox, radio or combobox. submit=true presses Enter afterwards.",
             json!({
                 "fields": json!({
                     "type": "array",
@@ -128,8 +128,8 @@ pub fn definitions() -> Value {
                     "items": json!({
                         "type": "object",
                         "properties": {
-                            "target": text_prop("Element ref or selector"),
-                            "value": { "description": "Value to set (string, number or boolean)" },
+                            "target": text_prop("ref or selector"),
+                            "value": { "description": "string, number or boolean" },
                             "type": text_prop("textbox (default) | checkbox | radio | combobox")
                         },
                         "required": json!(["target"])
@@ -143,7 +143,7 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_keyboard",
-            "Keyboard input: action=press with a key name (Enter, Tab, Escape, Control+A, ArrowDown) or action=type with text for the focused element.",
+            "action=press: key name (Enter, Tab, Escape, Control+A, ArrowDown); action=type: text into the focused element.",
             json!({
                 "action": text_prop("press (default) | type"),
                 "key": text_prop("Key name for press"),
@@ -154,20 +154,20 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_evaluate",
-            "Run JavaScript in the page, or on an element when target is given. Returns the JSON-serialized result. This is the cheapest way to extract structured data.",
+            "Run JavaScript in the page (or on target). Returns the JSON result. Cheapest way to extract structured data.",
             json!({
-                "expression": text_prop("Expression or function body, e.g. () => document.title or Array.from(document.links).map(a => a.href)"),
-                "target": text_prop("Optional element ref or selector; the function receives the element"),
+                "expression": text_prop("Expression or function body, e.g. () => document.title"),
+                "target": text_prop("Optional ref or selector; the function receives the element"),
                 "lease": lease_prop()
             }),
             json!(["expression"])
         ),
         tool(
             "browser_tabs",
-            "Manage tabs: list | new | close | select (0-based index). new with url navigates the new tab.",
+            "Tabs: list | new | close | select (0-based index); new can take a url.",
             json!({
                 "action": text_prop("list (default) | new | close | select"),
-                "index": num_prop("Tab index (0-based)"),
+                "index": num_prop("0-based tab index"),
                 "url": text_prop("URL for action=new"),
                 "lease": lease_prop()
             }),
@@ -175,7 +175,7 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_modal",
-            "Handle an open JavaScript dialog: action=accept|dismiss (prompt_text for prompt()). While a dialog is open every other browser call fails fast, so handle it first.",
+            "Handle an open JavaScript dialog: accept | dismiss (prompt_text for prompt()). Other calls fail while a dialog is open, so handle it first.",
             json!({
                 "action": text_prop("accept (default) | dismiss"),
                 "prompt_text": text_prop("Text for prompt() dialogs"),
@@ -185,9 +185,9 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_screenshot",
-            "Screenshot the page or an element. format=png|jpeg (jpeg with quality, usually much smaller), full_page for the whole document. The image is returned as an attachment.",
+            "Screenshot the page or target as png|jpeg (quality, usually much smaller); full_page for the whole document. Returned as an image.",
             json!({
-                "target": text_prop("Optional element ref or selector"),
+                "target": text_prop("Optional ref or selector"),
                 "format": text_prop("png (default) | jpeg"),
                 "quality": num_prop("JPEG quality 1-100 (default 70)"),
                 "full_page": bool_prop("Capture the full scrollable page"),
@@ -197,28 +197,28 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_wait_for",
-            "Wait for a condition: text appears (text), disappears (text_gone), an element is visible (target), the network goes idle (network_idle), or a fixed delay (ms). Prefer this over sleeping.",
+            "Wait for text, text_gone, target visible, network_idle or ms. Prefer this over sleeping.",
             json!({
                 "text": text_prop("Wait until this text is visible"),
                 "text_gone": text_prop("Wait until this text disappears"),
                 "target": text_prop("Wait until this element is visible"),
                 "network_idle": bool_prop("Wait until the network is idle"),
                 "ms": num_prop("Fixed delay in milliseconds"),
-                "timeout_ms": num_prop("Timeout in milliseconds (default 15000)"),
+                "timeout_ms": num_prop("default 15000"),
                 "lease": lease_prop()
             }),
             json!([])
         ),
         tool(
             "browser_lease",
-            "Manage leases (isolated browser contexts): open | close | list. Use one lease per agent to isolate cookies, storage and pages.",
+            "Manage leases (isolated browser contexts, one per agent/task): list | open | close | freeze | hibernate | wake | reset.",
             json!({
-                "action": text_prop("list (default) | open | close | freeze (pause JS, keep memory) | hibernate (export storage state and close the context) | wake | reset (fresh context)"),
+                "action": text_prop("list (default) | open | close | freeze | hibernate | wake | reset"),
                 "name": text_prop("Lease name"),
                 "viewport": json!({
                     "type": "object",
-                    "properties": { "width": num_prop("Viewport width"), "height": num_prop("Viewport height") },
-                    "description": "Optional viewport for action=open"
+                    "properties": { "width": num_prop("width"), "height": num_prop("height") },
+                    "description": "Viewport for action=open"
                 }),
                 "lease": lease_prop()
             }),
@@ -226,20 +226,20 @@ pub fn definitions() -> Value {
         ),
         tool(
             "browser_observe",
-            "Read buffered page telemetry instead of re-running JS: kind=console (level threshold debug|info|warning|error), pageerror, network (static=false hides assets, filter is a URL substring), downloads. Buffers are per lease and reset on navigation.",
+            "Buffered telemetry: console (level threshold), pageerror, network (filter = URL substring; static=false hides assets), downloads. Per lease; reset on navigation.",
             json!({
                 "kind": text_prop("console (default) | pageerror | network | downloads"),
-                "level": text_prop("console threshold: debug | info (default) | warning | error"),
-                "filter": text_prop("URL substring filter for kind=network"),
-                "static": bool_prop("Include static assets in network output (default false)"),
-                "limit": num_prop("Max items to return (default 50)"),
+                "level": text_prop("debug | info (default) | warning | error"),
+                "filter": text_prop("URL substring filter for network"),
+                "static": bool_prop("Include static assets (default false)"),
+                "limit": num_prop("Max items (default 50)"),
                 "lease": lease_prop()
             }),
             json!([])
         ),
         tool(
             "browser_status",
-            "Engine status: leases, pages, urls, snapshot cost, console errors, process info. Use it when something looks wrong.",
+            "Engine, lease and process status; use when something looks wrong.",
             json!({ "lease": lease_prop() }),
             json!([])
         )
