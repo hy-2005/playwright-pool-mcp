@@ -21,7 +21,10 @@ MCP client --stdio(JSON-RPC)--> browserd shim (Rust) --tcp(127.0.0.1, token)--> 
 ```
 
 - 第一次启动会自动拉起常驻 daemon（端口和 token 写在 `%LOCALAPPDATA%\browserd\daemon.json`），之后每个 MCP 会话只是一个几 MB 的 shim，共享同一个 node 引擎和同一个 Chrome。
+- daemon 以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 启动，并用 `daemon.lock` 做单实例互斥（并发拉起只有一个活下来），shim 退出/重启不影响它。
 - 客户端断开时 daemon 关闭该客户端的租约；长时间无客户端（默认 15 分钟）自动退出并回收浏览器。
+- 空闲分级回收：5 分钟冻结 → 30 分钟休眠租约（释放 context）→ 10 分钟没有活跃租约就关闭 Chrome → 无客户端 5 分钟再停掉 node 引擎（只剩 daemon，约 3 MB）；下一个请求自动重启引擎和浏览器。
+- 引擎进程崩溃或 daemon 被重启时自动恢复：daemon 检测到引擎退出会重启并重试当前请求，shim 检测到连接断开会重连新 daemon；返回里带 `note:` 提示租约状态已重置。
 - `BROWSERD_NO_DAEMON=1` 可回退到“每个 MCP 进程自带引擎”的模式。
 
 - Rust 负责：MCP 协议、工具面、租约路由、摘要装配、超时、错误语义。
@@ -41,10 +44,20 @@ cargo build --release
 ## 命令行
 
 ```powershell
-browserd.exe status   # 守护进程、Chrome、各租约状态（client/state/pages/console/net/url）
-browserd.exe stop     # 停止守护进程并回收浏览器
-browserd.exe doctor   # 自检：引擎脚本、node、playwright 搜索路径
+browserd.exe status          # 守护进程、Chrome、各租约状态（client/state/pages/console/net/url）
+browserd.exe status --json   # 同一份数据的完整 JSON（含 stats）
+browserd.exe stop            # 停止守护进程并回收浏览器
+browserd.exe doctor          # 自检：引擎脚本、node、playwright 搜索路径
 browserd.exe version
+```
+
+`status` 末尾附延迟统计（daemon 侧按 op 聚合，最多保留最近 256 个样本）：
+
+```
+limit   maxLeases=2
+stats   requests=4 uptime=0h0m
+  navigate     n=3     p50=1755   p95=3053   max=3053   avg=2108 ms
+  status       n=1     p50=3      p95=3      max=3      avg=3 ms
 ```
 
 ## 接入
@@ -87,12 +100,17 @@ browserd.exe version
 | `BROWSERD_CHROME_ARGS` | 空 | 追加 Chrome 启动参数 |
 | `BROWSERD_NO_DAEMON` | `0` | 1 = 不使用共享守护进程，每个 MCP 进程自带引擎 |
 | `BROWSERD_DAEMON_IDLE_MS` | `900000` | 无客户端多久后守护进程退出 |
+| `BROWSERD_ENGINE_IDLE_MS` | `300000` | 无客户端且无租约时，多久后停掉 node 引擎（daemon 保留，下次请求自动重启） |
+| `BROWSERD_BROWSER_IDLE_MS` | `600000` | 没有活跃租约时，多久后关闭 Chrome 释放内存 |
+| `BROWSERD_MAX_LEASES` | `0`（不限） | 全局活跃租约上限；满了就休眠最久未用的租约（2 秒内用过的视为忙，拒绝并提示） |
 
 ## 工具（14 个，对比旧池 32 个 / 117 个参数）
 
 `browser_navigate` `browser_snapshot` `browser_act` `browser_click` `browser_fill` `browser_keyboard` `browser_evaluate` `browser_tabs` `browser_modal` `browser_screenshot` `browser_wait_for` `browser_observe` `browser_lease` `browser_status`
 
 每个工具都接受可选 `lease`；每个返回都带状态摘要（url / title / tab / dialog / console / inflight）。
+
+tools/list 的 JSON 为 **10.1 KB**（旧池 32 个工具 15.0 KB）；描述按最短可懂原则压缩过。若客户端支持按需加载（DSH: `toolLoading: on-demand`），还能把这份常驻成本再降下来。
 
 - `browser_act`：一次调用按顺序执行多个动作，逐步返回耗时与失败定位，省掉 N-1 次往返。
 - `browser_snapshot`：`compact`（默认，视口内可交互节点）、`page`（全部可交互节点）、`full`（整棵树）、`diff`（只回上次以来的变化）。页面没变时返回 `unchanged`，只有 225 字节。
@@ -109,6 +127,6 @@ op：`hello` `lease.open|close|list|freeze|hibernate|wake|reset` `status` `navig
 
 ## 路线
 
-- M0（当前）：12 工具、租约、摘要、压缩快照、超时。
-- M1：`act` 批处理、`read/observe`、冻结/休眠、`browserd status` CLI、Job Object、每租约内存配额。
-- M2：把热路径引擎换成直连 CDP（WebSocket + flatten session），用 golden task 套件做 A/B，胜出才切。
+- M0：14 工具、租约、摘要、压缩快照、超时、`act` 批处理、observe、冻结/休眠。
+- M1（当前）：常驻 daemon + 多会话共享、生命周期、状态 CLI、租约上限 LRU、崩溃自愈、延迟统计、schema 压缩。
+- M2：golden task 套件做质量闸门；直连 CDP 引擎（WebSocket + flatten session），用套件 A/B，胜出才切。
